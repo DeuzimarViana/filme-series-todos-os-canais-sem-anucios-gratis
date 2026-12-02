@@ -1416,23 +1416,20 @@ class RedeCanaisApp:
             cmd.append('--hwdec=no')
             cmd.append('--audio-channels=stereo')
 
-            # Opções de áudio para TODOS os tipos (filmes, séries e canais ao vivo):
-            # --hwdec=no evita problemas de hardware decoding que causam falta de áudio
-            # --audio-channels=stereo força áudio estéreo compatível
-            cmd.append('--hwdec=no')
-            cmd.append('--audio-channels=stereo')
-
             # Configuração de output de áudio (auto-detecta se não configurado)
             audio_output = self.config.get('audio_output', 'auto')
             audio_device = self.config.get('audio_device', '')
 
             if audio_output == 'auto' or not audio_device:
-                # Auto-detecta dispositivo funcionando
-                detected_device = self.ensure_audio_device_configured()
-                if detected_device and detected_device != 'auto':
-                    cmd.append('--ao=alsa')
-                    cmd.append(f'--audio-device={detected_device}')
-                # Se 'auto', deixa o mpv decidir (não adiciona --ao)
+                if self.detect_pulse_sinks():
+                    # PipeWire (via pipewire-pulse) ou PulseAudio: caminho mais confiável
+                    cmd.append('--ao=pulse')
+                else:
+                    detected_device = self.ensure_audio_device_configured()
+                    if detected_device and detected_device != 'auto':
+                        cmd.append('--ao=alsa')
+                        cmd.append(f'--audio-device={detected_device}')
+                    # Se 'auto', deixa o mpv decidir (não adiciona --ao)
             else:
                 # Usa configuração manual do usuário
                 if audio_output and audio_output != 'auto':
@@ -1459,42 +1456,53 @@ class RedeCanaisApp:
 
         return cmd
 
-    def detect_audio_devices(self) -> List[Tuple[str, str]]:
-        """Detecta dispositivos de áudio disponíveis via aplay (ALSA).
+    def detect_pulse_sinks(self) -> bool:
+        """True se PipeWire/PulseAudio estiver rodando com pelo menos uma saída."""
+        if not IS_LINUX or not shutil.which('pactl'):
+            return False
+        try:
+            r = subprocess.run(['pactl', 'list', 'short', 'sinks'],
+                               capture_output=True, text=True, timeout=5)
+            return r.returncode == 0 and bool(r.stdout.strip())
+        except Exception:
+            return False
 
-        Retorna lista de (descricao, device_string) para usar com --audio-device.
+    def detect_audio_devices(self) -> List[Tuple[str, str]]:
+        """Detecta dispositivos ALSA via 'aplay -l'.
+
+        Retorna lista de (descricao, device_string) para usar com --audio-device,
+        no formato alsa/plughw:PLACA,DISPOSITIVO.
         """
         devices: List[Tuple[str, str]] = []
+        if not shutil.which('aplay'):
+            return devices
         try:
-            result = subprocess.run(['aplay', '-l'], capture_output=True, text=True, timeout=5)
-            output = result.stdout
-            for line in output.splitlines():
-                line = line.strip()
-                if 'dispositivo' in line and ':' in line:
-                    # Ex: placa 0: NVidia [HDA NVidia], dispositivo 3: HDMI 0 [HDMI 0]
-                    parts = line.split('dispositivo')
-                    if len(parts) >= 2:
-                        card_info = parts[0].strip()
-                        dev_info = parts[1].strip()
-                        dev_num = dev_info.split(':')[0].strip()
-                        name = f"{card_info} (dispositivo {dev_num})"
-                        devices.append((name, f'alsa/hw:{dev_num}'))
+            # LC_ALL=C força a saída em inglês; antes o parser só entendia
+            # "dispositivo" (pt-BR) e falhava em qualquer outro idioma do sistema.
+            env = dict(os.environ, LC_ALL='C', LANG='C', LANGUAGE='C')
+            result = subprocess.run(['aplay', '-l'], capture_output=True,
+                                    text=True, timeout=5, env=env)
+            pattern = re.compile(
+                r'card\s+(\d+):\s*([^\[]*?)\s*\[([^\]]*)\],\s*device\s+(\d+):\s*[^\[]*\[([^\]]*)\]')
+            for line in result.stdout.splitlines():
+                m = pattern.search(line)
+                if m:
+                    card, _cid, card_name, dev, dev_name = m.groups()
+                    devices.append((f"{card_name} - {dev_name}",
+                                    f'alsa/plughw:{card},{dev}'))
         except Exception:
             pass
         return devices
 
-    def test_audio_device(self, device: str, timeout: int = 3) -> bool:
-        """Testa se um dispositivo de áudio ALSA funciona reproduzindo um tom de teste.
-
-        Retorna True se o dispositivo funcionar.
-        """
+    def test_audio_device(self, device: str, timeout: int = 5) -> bool:
+        """Testa se um dispositivo ALSA abre, tocando 1s de silêncio (sem barulho)."""
+        if not shutil.which('aplay'):
+            return False
         try:
-            # Usa speaker-test para testar o dispositivo (rápido, 1 segundo)
             result = subprocess.run(
-                ['speaker-test', '-D', device.replace('alsa/', ''), '-c', '2', '-t', 'wav', '-l', '1'],
-                capture_output=True,
-                timeout=timeout
-            )
+                ['aplay', '-q', '-D', device.replace('alsa/', ''),
+                 '-d', '1', '-f', 'S16_LE', '-r', '48000', '-c', '2', '/dev/zero'],
+                capture_output=True, timeout=timeout)
             return result.returncode == 0
         except Exception:
             return False
@@ -1512,7 +1520,11 @@ class RedeCanaisApp:
         devices = self.detect_audio_devices()
 
         if not devices:
-            console.print("[yellow]Nenhum dispositivo ALSA encontrado[/yellow]")
+            if self.detect_pulse_sinks():
+                console.print("[green]✓ PipeWire/PulseAudio ativo - o mpv usará --ao=pulse[/green]")
+            else:
+                console.print("[yellow]Nenhum dispositivo ALSA encontrado[/yellow]")
+                console.print("[dim]Instale 'alsa-utils' e confira: aplay -l[/dim]")
             return None
 
         console.print(f"[dim]Encontrados {len(devices)} dispositivo(s), testando...[/dim]")
@@ -1741,6 +1753,9 @@ class RedeCanaisApp:
             return
         
         console.print("[cyan]Iniciando detecção...[/cyan]")
+        if self.detect_pulse_sinks():
+            console.print("\n[green]✓ PipeWire/PulseAudio detectado: o mpv usará --ao=pulse automaticamente.[/green]")
+            return
         device = self.auto_detect_working_audio_device()
         
         if device:
