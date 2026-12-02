@@ -30,17 +30,17 @@ Advanced interactive terminal client for **RedeCanais** - Watch movies, series, 
 ║                                                                              ║
 ║    ██████╗ ███████╗██████╗ ███████╗██████╗  █████╗ ██████╗ ███████╗██████╗  ║
 ║    ██╔══██╗██╔════╝██╔══██╗██╔════╝██╔══██╗██╔══██╗██╔══██╗██╔════╝██╔══██╗ ║
-║    ██████╔╝█████╗  ██████═╝█████╗  ██████═╝███████║██████═╝█████╗  ██████═╝ ║
-║    ██══██╗██═══╝  ██══██╗██═══╝  ██══██╗██══██╗██══██╗██══██╗██═══╝  ██══██╗ ║
-║    ██████═╝███████╗██║  ██║███████╗██║  ██║██║  ██║██║  ██║███████╗██║  ██║ ║
-║    ═════╝ ══════╝══╝  ══╝══════╝══╝  ══╝══╝  ══╝══╝  ══╝══════╝══╝  ══╝ ║
+║    ██████╔╝█████╗  ██████╔╝█████╗  ██████╔╝███████║██████╔╝█████╗  ██████╔╝ ║
+║    ██╔══██╗██╔══╝  ██╔══██╗██╔══╝  ██╔══██╗██╔══██║██╔══██╗██╔══╝  ██╔══██╗ ║
+║    ██████╔╝███████╗██║  ██║███████╗██║  ██║██║  ██║██║  ██║███████╗██║  ██║ ║
+║    ╚═════╝ ╚══════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝ ║
 ║                                                                              ║
 ║    ███████╗████████╗ █████╗ ██████╗ ██████╗  ██████╗ ██████╗ ███████╗       ║
-║    ██════╝═══██═══╝██══██╗██══██╗██══██╗██══██╗██═══██╗██══██╗██════╝       ║
-║    ███████╗   ██║   ███████║██████═╝██████═╝██║   ██║██████═╝█████╗         ║
-║    ═════██║   ██║   ██══██║██═══╝  ██══██╗██║   ██║██══██╗██═══╝         ║
-║    ███████║   ██║   ██║  ██║██║     ██║  ██║═██████═╝██║  ██║███████╗       ║
-║    ══════╝   ══╝   ══╝  ══╝══╝     ══╝  ══╝ ═════╝ ══╝  ══╝══════╝       ║
+║    ██╔════╝╚══██╔══╝██╔══██╗██╔══██╗██╔══██╗██╔═══██╗██╔══██╗██╔════╝       ║
+║    ███████╗   ██║   ███████║██████╔╝██████╔╝██║   ██║██████╔╝█████╗         ║
+║    ╚════██║   ██║   ██╔══██║██╔═══╝ ██╔══██╗██║   ██║██╔══██╗██╔══╝         ║
+║    ███████║   ██║   ██║  ██║██║     ██║  ██║╚██████╔╝██║  ██║███████╗       ║
+║    ╚══════╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚══════╝       ║
 ║                                                                              ║
 ║         🎬  Animes • Séries • Novelas • Filmes • Doramas • Desenhos  🎬      ║
 ║                    📺  Canais de TV Ao Vivo  📺                              ║
@@ -53,8 +53,8 @@ Advanced interactive terminal client for **RedeCanais** - Watch movies, series, 
 ### Quick Install (Recommended)
 
 ```bash
-git clone https://github.com/yourusername/redecanais-cli.git
-cd redecanais-cli
+git clone https://github.com/DeuzimarViana/filme-series-todos-os-canais-sem-anucios-gratis.git
+cd filme-series-todos-os-canais-sem-anucios-gratis
 chmod +x install.sh
 ./install.sh
 ```
@@ -77,8 +77,8 @@ disponíveis, e configura tudo (Python, venv, dependências, players e launcher)
 
 ```bash
 # Clone e entre na pasta
-git clone https://github.com/yourusername/redecanais-cli.git
-cd redecanais-cli
+git clone https://github.com/DeuzimarViana/filme-series-todos-os-canais-sem-anucios-gratis.git
+cd filme-series-todos-os-canais-sem-anucios-gratis
 
 # Executa o instalador universal
 python3 install.py        # Linux / macOS
@@ -193,12 +193,19 @@ Supported players: `mpv`, `vlc`, `celluloid`, or custom command like `mpv --vo=g
 ## Project Structure
 
 ```
-redecanais-cli/
-├── redecanais_cli.py    # Main application
-├── requirements.txt     # Python dependencies
-├── install.sh          # Installation script
-├── README.md           # This file
-└── LICENSE             # MIT License
+filme-series-todos-os-canais-sem-anucios-gratis/
+├── redecanais_cli.py      # Aplicação principal
+├── requirements.txt       # Dependências Python
+├── install.py             # Instalador universal (Linux / macOS / Windows)
+├── install.sh             # Instalador rápido para Linux
+├── run_redecanais.sh      # Launcher Linux/macOS
+├── run_redecanais.bat     # Launcher Windows
+├── demo.py                # Demonstração
+├── debug_*.py, test_*.py  # Scripts de teste e depuração
+├── BANNER.txt             # Banner ASCII
+├── MANUAL.md              # Manual do usuário
+├── README.md              # Este arquivo
+└── LICENSE                # MIT License
 ```
 
 ## How It Works
