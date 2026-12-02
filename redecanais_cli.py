@@ -731,7 +731,7 @@ class Banner:
 ║    ██████╗ ███████╗██████╗ ███████╗██████╗  █████╗ ██████╗ ███████╗██████╗  ║
 ║    ██╔══██╗██╔════╝██╔══██╗██╔════╝██╔══██╗██╔══██╗██╔══██╗██╔════╝██╔══██╗ ║
 ║    ██████╔╝█████╗  ██████╔╝█████╗  ██████╔╝███████║██████╔╝█████╗  ██████╔╝ ║
-║    ██╔══██╗██╔══╝  ██╔══██╗██╔══╝  ██╔══██╗██╔══██╗██╔══██╗██╔══╝  ██╔══██╗ ║
+║    ██╔══██╗██╔══╝  ██╔══██╗██╔══╝  ██╔══██╗██╔══██║██╔══██╗██╔══╝  ██╔══██╗ ║
 ║    ██████╔╝███████╗██║  ██║███████╗██║  ██║██║  ██║██║  ██║███████╗██║  ██║ ║
 ║    ╚═════╝ ╚══════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝ ║
 ║                                                                              ║
@@ -1896,11 +1896,11 @@ class RedeCanaisApp:
             elif choice == "3":
                 self.open_in_browser(video.url)
             elif choice == "4":
-                import pyperclip
                 try:
+                    import pyperclip
                     pyperclip.copy(video.url)
                     console.print("[green]Link copiado para a área de transferência[/green]")
-                except:
+                except Exception:
                     console.print(f"[dim]Link: {video.url}[/dim]")
             elif choice == "5":
                 break
@@ -1957,6 +1957,9 @@ class RedeCanaisApp:
                 break
             elif action == "login":
                 self.handle_login()
+            elif action == "register":
+                console.print("[yellow]O cadastro é feito pelo site. Abrindo no navegador...[/yellow]")
+                self.open_in_browser(BASE_URL)
             elif action == "logout":
                 self.session_manager.logout()
                 console.print("[green]Logout realizado[/green]")
