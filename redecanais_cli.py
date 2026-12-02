@@ -56,6 +56,7 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 SYSTEM = platform.system()
 IS_WINDOWS = SYSTEM == "Windows"
 IS_MACOS = SYSTEM == "Darwin"
+IS_LINUX = SYSTEM == "Linux"
 
 
 def _default_config_dir() -> Path:
@@ -1010,7 +1011,8 @@ class InteractiveMenu:
             (f"⚡  Auto-play: {'Sim' if cfg.get('auto_play') else 'Não'}", "autoplay"),
             (f"🖼️  Mostrar thumbnails: {'Sim' if cfg.get('show_thumbnails') else 'Não'}", "thumbs"),
             (f"🌐  Idioma: {cfg.get('language')}", "language"),
-            ("🔙  Voltar", "back")
+            (f"🔊  Detectar dispositivo de áudio automaticamente", "audio_detect"),
+            (f"🔙  Voltar", "back")
         ]
         
         console.print(Panel.fit("[bold cyan]CONFIGURAÇÕES[/bold cyan]", border_style="cyan"))
@@ -1414,13 +1416,29 @@ class RedeCanaisApp:
             cmd.append('--hwdec=no')
             cmd.append('--audio-channels=stereo')
 
-            # Configuração de output de áudio (do config do usuário)
+            # Opções de áudio para TODOS os tipos (filmes, séries e canais ao vivo):
+            # --hwdec=no evita problemas de hardware decoding que causam falta de áudio
+            # --audio-channels=stereo força áudio estéreo compatível
+            cmd.append('--hwdec=no')
+            cmd.append('--audio-channels=stereo')
+
+            # Configuração de output de áudio (auto-detecta se não configurado)
             audio_output = self.config.get('audio_output', 'auto')
             audio_device = self.config.get('audio_device', '')
-            if audio_output and audio_output != 'auto':
-                cmd.append(f'--ao={audio_output}')
-            if audio_device:
-                cmd.append(f'--audio-device={audio_device}')
+
+            if audio_output == 'auto' or not audio_device:
+                # Auto-detecta dispositivo funcionando
+                detected_device = self.ensure_audio_device_configured()
+                if detected_device and detected_device != 'auto':
+                    cmd.append('--ao=alsa')
+                    cmd.append(f'--audio-device={detected_device}')
+                # Se 'auto', deixa o mpv decidir (não adiciona --ao)
+            else:
+                # Usa configuração manual do usuário
+                if audio_output and audio_output != 'auto':
+                    cmd.append(f'--ao={audio_output}')
+                if audio_device:
+                    cmd.append(f'--audio-device={audio_device}')
 
             cmd.append(url)
         elif 'vlc' in cmd[0]:
@@ -1464,6 +1482,82 @@ class RedeCanaisApp:
         except Exception:
             pass
         return devices
+
+    def test_audio_device(self, device: str, timeout: int = 3) -> bool:
+        """Testa se um dispositivo de áudio ALSA funciona reproduzindo um tom de teste.
+
+        Retorna True se o dispositivo funcionar.
+        """
+        try:
+            # Usa speaker-test para testar o dispositivo (rápido, 1 segundo)
+            result = subprocess.run(
+                ['speaker-test', '-D', device.replace('alsa/', ''), '-c', '2', '-t', 'wav', '-l', '1'],
+                capture_output=True,
+                timeout=timeout
+            )
+            return result.returncode == 0
+        except Exception:
+            return False
+
+    def auto_detect_working_audio_device(self) -> Optional[str]:
+        """Detecta e testa automaticamente dispositivos de áudio, retorna o primeiro que funciona.
+
+        Testa cada dispositivo ALSA disponível até encontrar um que funcione.
+        Retorna a device_string (ex: 'alsa/hw:1') ou None se nenhum funcionar.
+        """
+        if not IS_LINUX:
+            return None
+
+        console.print("[cyan]Detectando dispositivos de áudio...[/cyan]")
+        devices = self.detect_audio_devices()
+
+        if not devices:
+            console.print("[yellow]Nenhum dispositivo ALSA encontrado[/yellow]")
+            return None
+
+        console.print(f"[dim]Encontrados {len(devices)} dispositivo(s), testando...[/dim]")
+
+        for name, device in devices:
+            console.print(f"[dim]Testando: {name} ({device})...[/dim]")
+            if self.test_audio_device(device):
+                console.print(f"[green]✓ Dispositivo funcionando: {name} ({device})[/green]")
+                return device
+            else:
+                console.print(f"[dim]✗ {name} não respondeu[/dim]")
+
+        console.print("[yellow]Nenhum dispositivo de áudio respondeu ao teste[/yellow]")
+        return None
+
+    def ensure_audio_device_configured(self) -> str:
+        """Garante que há um dispositivo de áudio configurado e funcionando.
+
+        Ordem de prioridade:
+        1. Configuração manual do usuário (config.json)
+        2. Auto-detecção do primeiro dispositivo funcionando
+        3. Fallback para 'auto' (deixa o mpv decidir)
+
+        Retorna a device_string a ser usada.
+        """
+        # 1. Verifica configuração manual
+        configured = self.config.get('audio_device', '')
+        if configured:
+            # Testa se o configurado ainda funciona
+            if self.test_audio_device(configured):
+                return configured
+            else:
+                console.print(f"[yellow]Dispositivo configurado ({configured}) não responde, tentando auto-detectar...[/yellow]")
+
+        # 2. Auto-detecta
+        detected = self.auto_detect_working_audio_device()
+        if detected:
+            # Salva na configuração para uso futuro
+            self.config.set('audio_device', detected)
+            self.config.set('audio_output', 'alsa')
+            return detected
+
+        # 3. Fallback
+        console.print("[yellow]Usando seleção automática do mpv (--ao=auto)[/yellow]")
+        return 'auto'
 
     def try_fallback_players(
         self,
@@ -1634,6 +1728,27 @@ class RedeCanaisApp:
             langs = ["pt-BR", "en-US", "es-ES"]
             choice = Prompt.ask("Idioma", choices=[str(i) for i in range(1, len(langs)+1)], default="1")
             self.config.set('language', langs[int(choice)-1])
+        elif option == "audio_detect":
+            self.handle_audio_detection()
+    
+    def handle_audio_detection(self):
+        """Handle automatic audio device detection and configuration"""
+        console.print(Panel.fit("[bold cyan]DETECÇÃO AUTOMÁTICA DE ÁUDIO[/bold cyan]", border_style="cyan"))
+        console.print("[dim]Isso testará cada dispositivo de áudio ALSA até encontrar um que funcione.[/dim]\n")
+        
+        if not IS_LINUX:
+            console.print("[yellow]Detecção automática disponível apenas no Linux[/yellow]")
+            return
+        
+        console.print("[cyan]Iniciando detecção...[/cyan]")
+        device = self.auto_detect_working_audio_device()
+        
+        if device:
+            console.print(f"\n[green]✓ Dispositivo detectado e configurado: {device}[/green]")
+            console.print("[dim]A configuração foi salva e será usada automaticamente.[/dim]")
+        else:
+            console.print("\n[yellow]Nenhum dispositivo funcionando foi encontrado.[/yellow]")
+            console.print("[dim]Verifique se os drivers de áudio estão carregados e tente novamente.[/dim]")
     
     def run_movies_flow(self):
         """Handle movies/series browsing"""
