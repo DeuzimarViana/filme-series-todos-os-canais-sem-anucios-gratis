@@ -17,6 +17,12 @@ Advanced interactive terminal client for **RedeCanais** - Watch movies, series, 
 - 💾 **Smart Caching** - Faster loading with automatic cache
 - 🔒 **Secure** - No credentials stored in plain text
 
+## Documentação
+
+- 📖 **Manual do Usuário:** [MANUAL.md](MANUAL.md) - Guia completo de instalação, uso e solução de problemas
+- 🎨 **Banner ASCII:** [BANNER.txt](BANNER.txt) - Banner personalizado do projeto
+- 📄 **Licença:** [LICENSE](LICENSE) - MIT License
+
 ## Screenshots
 
 ```
