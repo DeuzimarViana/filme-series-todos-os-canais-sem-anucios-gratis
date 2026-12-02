@@ -1,0 +1,31 @@
+# Ambiente virtual
+venv/
+.env
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Cache do aplicativo
+.config/redecanais_cli/cache/
+
+# Configuração local
+.config/redecanais_cli/config.json
+.config/redecanais_cli/session.json
+
+# Downloads
+Videos/RedeCanais/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log

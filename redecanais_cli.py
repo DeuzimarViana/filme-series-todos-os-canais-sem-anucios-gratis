@@ -1,0 +1,1941 @@
+#!/usr/bin/env python3
+"""
+RedeCanais CLI - Advanced Interactive Terminal Client
+Features:
+- Custom ASCII banner
+- Interactive menu system
+- Movie/Series listing with pagination
+- TV Channels listing with categories
+- Video player integration (mpv/vlc)
+- Login system
+- Search functionality
+- Favorites/Watchlist
+- Episode selector for series
+- Download support (yt-dlp)
+- Theme support
+"""
+
+import os
+import sys
+import re
+import json
+import time
+import getpass
+import platform
+import subprocess
+import threading
+import shutil
+from datetime import datetime
+from urllib.parse import urljoin, quote_plus, urlparse
+from typing import List, Dict, Optional, Any, Tuple
+from dataclasses import dataclass, asdict, field
+from pathlib import Path
+
+import requests
+from bs4 import BeautifulSoup
+from rich.console import Console
+from rich.table import Table
+from rich.panel import Panel
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
+from rich.prompt import Prompt, Confirm, IntPrompt
+from rich.text import Text
+from rich.align import Align
+from rich.columns import Columns
+from rich.layout import Layout
+from rich.live import Live
+from rich.tree import Tree
+from rich import box
+from rich.style import Style
+from rich.theme import Theme
+
+# Configuration
+BASE_URL = "https://redecanaisby.icu"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+# Platform detection (Linux, macOS, Windows 10/11)
+SYSTEM = platform.system()
+IS_WINDOWS = SYSTEM == "Windows"
+IS_MACOS = SYSTEM == "Darwin"
+
+
+def _default_config_dir() -> Path:
+    """Config dir per OS: %APPDATA% on Windows, ~/.config elsewhere"""
+    if IS_WINDOWS:
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "redecanais_cli"
+        return Path.home() / "AppData" / "Roaming" / "redecanais_cli"
+    return Path.home() / ".config" / "redecanais_cli"
+
+
+def _default_download_dir() -> Path:
+    """Download dir per OS: ~/Movies on macOS, ~/Videos elsewhere (Win10/11 included)"""
+    if IS_MACOS:
+        return Path.home() / "Movies" / "RedeCanais"
+    return Path.home() / "Videos" / "RedeCanais"
+
+
+CONFIG_DIR = _default_config_dir()
+CONFIG_FILE = CONFIG_DIR / "config.json"
+CACHE_DIR = CONFIG_DIR / "cache"
+SESSION_FILE = CONFIG_DIR / "session.json"
+DOWNLOAD_DIR = _default_download_dir()
+
+
+def _detect_players() -> List[str]:
+    """Detect installed players + browser fallback (works on any OS)"""
+    players = [p for p in ["mpv", "vlc", "celluloid"] if shutil.which(p)]
+    players.append("navegador")  # open with the OS default browser/player
+    return players
+
+
+# Player preferences
+PLAYERS = _detect_players() + ["mpv --vo=gpu-next", "vlc --fullscreen"]
+
+
+def run_subprocess(cmd: List[str], **kwargs) -> subprocess.CompletedProcess:
+    """Run subprocess hiding the extra console window on Windows"""
+    if IS_WINDOWS:
+        kwargs.setdefault("creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return subprocess.run(cmd, **kwargs)
+
+# Custom theme
+CUSTOM_THEME = Theme({
+    "info": "cyan",
+    "warning": "yellow",
+    "error": "red bold",
+    "success": "green bold",
+    "title": "bold cyan",
+    "subtitle": "bold yellow",
+    "menu.number": "bold white",
+    "menu.item": "white",
+    "menu.hotkey": "bold yellow",
+    "video.title": "bold white",
+    "video.quality": "green",
+    "video.series": "yellow",
+    "video.movie": "cyan",
+    "video.new": "bold green",
+    "channel.name": "white",
+    "channel.number": "yellow",
+    "channel.category": "green",
+    "progress.bar": "cyan",
+    "progress.percent": "bold cyan",
+})
+
+# Rich console
+console = Console(theme=CUSTOM_THEME)
+
+
+@dataclass
+class VideoItem:
+    """Represents a movie/series/video item"""
+    id: str
+    title: str
+    url: str
+    thumbnail: str
+    category: str = ""
+    duration: str = ""
+    views: str = ""
+    date: str = ""
+    quality: str = ""
+    is_new: bool = False
+    is_series: bool = False
+    episode_count: int = 0
+    episodes: List[Dict] = field(default_factory=list)  # For series: list of episodes
+    description: str = ""
+    rating: str = ""
+    year: str = ""
+    cast: str = ""
+    genre: str = ""
+    
+    def to_dict(self):
+        return asdict(self)
+    
+    @classmethod
+    def from_dict(cls, data):
+        # Handle backward compatibility
+        if 'episodes' not in data:
+            data['episodes'] = []
+        return cls(**data)
+
+
+@dataclass
+class TVChannel:
+    """Represents a TV channel"""
+    id: str
+    name: str
+    number: str
+    logo_url: str
+    category: str
+    is_live: bool = True
+    stream_url: str = ""
+    
+    def to_dict(self):
+        return asdict(self)
+    
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**data)
+
+
+@dataclass
+class Category:
+    """Represents a content category"""
+    name: str
+    url: str
+    count: int = 0
+
+
+class SessionManager:
+    """Manages user session and authentication"""
+    
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": USER_AGENT})
+        self.logged_in = False
+        self.username = ""
+        self.user_id = ""
+        self.load_session()
+    
+    def load_session(self):
+        """Load saved session from file"""
+        if SESSION_FILE.exists():
+            try:
+                with open(SESSION_FILE, 'r') as f:
+                    data = json.load(f)
+                    self.session.cookies.update(data.get('cookies', {}))
+                    self.logged_in = data.get('logged_in', False)
+                    self.username = data.get('username', '')
+                    self.user_id = data.get('user_id', '')
+                    # Verify session is still valid
+                    if self.logged_in and self.verify_session():
+                        console.print(f"[success]✓ Sessão restaurada para {self.username}[/success]")
+                    else:
+                        self.logged_in = False
+                        self.username = ""
+                        self.user_id = ""
+            except Exception as e:
+                console.print(f"[warning]Aviso: Não foi possível carregar sessão: {e}[/warning]")
+    
+    def save_session(self):
+        """Save current session to file"""
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        data = {
+            'cookies': requests.utils.dict_from_cookiejar(self.session.cookies),
+            'logged_in': self.logged_in,
+            'username': self.username,
+            'user_id': self.user_id,
+            'saved_at': datetime.now().isoformat()
+        }
+        with open(SESSION_FILE, 'w') as f:
+            json.dump(data, f)
+    
+    def verify_session(self) -> bool:
+        """Verify if current session is valid"""
+        try:
+            resp = self.session.get(BASE_URL, timeout=10)
+            return "_LOGGEDIN_ =  true" in resp.text or "logout" in resp.text.lower()
+        except:
+            return False
+    
+    def login(self, username: str, password: str) -> bool:
+        """Perform login"""
+        try:
+            # First get the login page to get any CSRF tokens
+            login_page = self.session.get(f"{BASE_URL}/login.html", timeout=10)
+            soup = BeautifulSoup(login_page.text, 'html.parser')
+            
+            # Find login form
+            form = soup.find('form', {'id': 'login-form'}) or soup.find('form', action='/login.php')
+            if not form:
+                form = soup.find('form', method='post')
+            
+            payload = {
+                'username': username,
+                'pass': password,
+                'Login': 'Login'
+            }
+            
+            # Add any hidden fields
+            for hidden in form.find_all('input', type='hidden'):
+                payload[hidden.get('name', '')] = hidden.get('value', '')
+            
+            resp = self.session.post(f"{BASE_URL}/login.php", data=payload, timeout=15)
+            
+            # Check if login succeeded
+            if "logout" in resp.text.lower() or "_LOGGEDIN_ =  true" in resp.text:
+                self.logged_in = True
+                self.username = username
+                # Try to get user ID
+                self.extract_user_info(resp.text)
+                self.save_session()
+                return True
+            return False
+        except Exception as e:
+            console.print(f"[error]Erro no login: {e}[/error]")
+            return False
+    
+    def extract_user_info(self, html: str):
+        """Extract user ID and info from HTML"""
+        try:
+            soup = BeautifulSoup(html, 'html.parser')
+            # Look for user profile link or ID
+            user_link = soup.find('a', href=re.compile(r'/user/'))
+            if user_link:
+                href = user_link.get('href', '')
+                match = re.search(r'/user/([^/]+)/', href)
+                if match:
+                    self.user_id = match.group(1)
+        except:
+            pass
+    
+    def logout(self):
+        """Logout and clear session"""
+        try:
+            self.session.get(f"{BASE_URL}/logout.php", timeout=10)
+        except:
+            pass
+        self.session.cookies.clear()
+        self.logged_in = False
+        self.username = ""
+        self.user_id = ""
+        if SESSION_FILE.exists():
+            SESSION_FILE.unlink()
+    
+    def is_premium(self) -> bool:
+        """Check if user has premium access"""
+        # This would need to be implemented based on site's premium indicators
+        return False
+
+
+class CacheManager:
+    """Simple file-based cache for HTML responses"""
+    
+    def __init__(self, ttl: int = 300):  # 5 minutes default TTL
+        self.ttl = ttl
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    
+    def _get_cache_path(self, url: str) -> Path:
+        safe_name = re.sub(r'[^\w\-_.]', '_', url)
+        return CACHE_DIR / f"{safe_name[:200]}.cache"
+    
+    def get(self, url: str) -> Optional[str]:
+        path = self._get_cache_path(url)
+        if path.exists():
+            try:
+                with open(path, 'r') as f:
+                    data = json.load(f)
+                    if time.time() - data['timestamp'] < self.ttl:
+                        return data['content']
+            except:
+                pass
+        return None
+    
+    def set(self, url: str, content: str):
+        path = self._get_cache_path(url)
+        try:
+            data = {'timestamp': time.time(), 'content': content}
+            with open(path, 'w') as f:
+                json.dump(data, f)
+        except:
+            pass
+    
+    def clear(self):
+        for f in CACHE_DIR.glob("*.cache"):
+            try:
+                f.unlink()
+            except:
+                pass
+
+
+class RedeCanaisParser:
+    """Parses HTML content from RedeCanais"""
+    
+    @staticmethod
+    def parse_video_list(html: str, base_url: str = BASE_URL) -> List[VideoItem]:
+        """Parse video listings from HTML"""
+        soup = BeautifulSoup(html, 'html.parser')
+        videos = []
+        
+        # Primary selector for the main video grid
+        containers = soup.select('ul.pm-ul-browse-videos li')
+        
+        # If not found, try carousel
+        if not containers:
+            containers = soup.select('ul.pm-ul-carousel-videos li')
+        
+        # If still not found, try generic thumbnail containers
+        if not containers:
+            containers = soup.select('div.thumbnail')
+        
+        # Deduplicate by ID
+        seen_ids = set()
+        
+        for container in containers:
+            try:
+                # Find the main video link (not the watch later link)
+                links = container.find_all('a', href=True)
+                video_link = None
+                for link in links:
+                    href = link.get('href', '')
+                    # Skip modal links and user links
+                    if href.startswith('#') or '/user/' in href or 'javascript:' in href:
+                        continue
+                    if '.html' in href and '_' in href:
+                        video_link = link
+                        break
+                
+                if not video_link:
+                    continue
+                
+                href = video_link.get('href', '')
+                if not href or href.startswith('#'):
+                    continue
+                
+                # Extract video ID from URL
+                vid_match = re.search(r'_([a-f0-9]{8,})\.html', href)
+                video_id = vid_match.group(1) if vid_match else href.split('/')[-1].replace('.html', '')
+                
+                # Deduplicate
+                if video_id in seen_ids:
+                    continue
+                seen_ids.add(video_id)
+                
+                # Get title - prefer the h3 in caption
+                title = ""
+                h3 = container.find('h3')
+                if h3:
+                    a_in_h3 = h3.find('a')
+                    if a_in_h3:
+                        title = a_in_h3.get('title', '') or a_in_h3.text.strip()
+                if not title:
+                    title = video_link.get('title', '') or video_link.text.strip()
+                title = re.sub(r'\s+', ' ', title).strip()
+                
+                if not title or len(title) < 3:
+                    continue
+                
+                # Get thumbnail
+                img = container.find('img')
+                thumbnail = ""
+                if img:
+                    thumbnail = img.get('data-src') or img.get('src') or img.get('data-original', '')
+                
+                # Get metadata
+                meta = container.find('div', class_='pm-video-meta')
+                views = ""
+                date = ""
+                if meta:
+                    views_elem = meta.find('span', class_='pm-video-views')
+                    if views_elem:
+                        views = views_elem.text.strip()
+                    date_elem = meta.find('time') or meta.find('span', class_='pm-video-since')
+                    if date_elem:
+                        date = date_elem.get('datetime', '') or date_elem.text.strip()
+                
+                # Check if new
+                is_new = bool(container.find('span', class_='label-new'))
+                
+                # Determine quality from title
+                quality = ""
+                for q in ['4K', '2160p', '1080p', '720p', '480p', '360p']:
+                    if q.lower() in title.lower():
+                        quality = q
+                        break
+                
+                # Check if series
+                is_series = 'episodios' in href.lower() or 'serie' in href.lower() or 'season' in href.lower() or 'lista-de-episodios' in href.lower()
+                
+                videos.append(VideoItem(
+                    id=video_id,
+                    title=title,
+                    url=urljoin(base_url, href),
+                    thumbnail=thumbnail,
+                    views=views,
+                    date=date,
+                    quality=quality,
+                    is_new=is_new,
+                    is_series=is_series
+                ))
+            except Exception as e:
+                continue
+        
+        return videos
+
+    @staticmethod
+    def parse_search_results(html: str, base_url: str = BASE_URL) -> List[VideoItem]:
+        """Parse search.php results.
+
+        The search page uses a different layout than browse pages:
+        <div class="listagem"><div><span>Title</span> - <a href="/x_abc12345.html?audio=dub">Acessar</a></div>...
+        """
+        soup = BeautifulSoup(html, 'html.parser')
+        videos = []
+        seen_ids = set()
+
+        container = soup.select_one('div.listagem')
+        items = container.find_all('div') if container else []
+
+        # Fallback: any link matching the video URL pattern inside the page body
+        if not items:
+            items = soup.select('a[href]')
+
+        for item in items:
+            try:
+                if item.name == 'a':
+                    link, span = item, None
+                else:
+                    link = item.find('a', href=True)
+                    span = item.find('span')
+                if not link:
+                    continue
+                href = link.get('href', '')
+                if '.html' not in href or href.startswith('#'):
+                    continue
+
+                vid_match = re.search(r'_([a-f0-9]{8,})\.html', href)
+                video_id = vid_match.group(1) if vid_match else href.split('/')[-1].split('?')[0].replace('.html', '')
+                if video_id in seen_ids:
+                    continue
+                seen_ids.add(video_id)
+
+                title = ''
+                if span:
+                    title = span.get_text(strip=True)
+                if not title:
+                    title = link.get('title', '') or link.get_text(strip=True)
+                title = re.sub(r'\s+', ' ', title).strip()
+                if not title or len(title) < 3:
+                    continue
+
+                quality = ''
+                for q in ['4K', '2160p', '1080p', '720p', '480p', '360p']:
+                    if q.lower() in title.lower():
+                        quality = q
+                        break
+
+                is_series = 'lista-de-episodios' in href.lower() or 'serie' in href.lower()
+
+                # Strip query string (?audio=dub) - the app resolves audio itself
+                clean_href = href.split('?')[0]
+
+                videos.append(VideoItem(
+                    id=video_id,
+                    title=title,
+                    url=urljoin(base_url, clean_href),
+                    thumbnail='',
+                    quality=quality,
+                    is_series=is_series,
+                ))
+            except Exception:
+                continue
+
+        return videos
+
+    @staticmethod
+    def parse_categories(html: str) -> List[Category]:
+        """Parse categories from sidebar/menu"""
+        soup = BeautifulSoup(html, 'html.parser')
+        categories = []
+        
+        # From nav menu
+        for link in soup.select('.navslide-wrap a[href*="/browse-"]'):
+            name = link.text.strip()
+            href = link.get('href', '')
+            if name and href:
+                categories.append(Category(name=name, url=urljoin(BASE_URL, href)))
+        
+        # From filter buttons on channels page
+        for btn in soup.select('#filters button[data-category]'):
+            name = btn.text.strip()
+            if name and name != "Todos":
+                categories.append(Category(name=name, url=f"{BASE_URL}/canais-de-tv/?cat={quote_plus(name)}"))
+        
+        return categories
+    
+    @staticmethod
+    def parse_tv_channels(html: str) -> List[TVChannel]:
+        """Parse TV channels from HTML"""
+        soup = BeautifulSoup(html, 'html.parser')
+        channels = []
+
+        # Extract real player URLs from inline JS: window.tvChannels = [{id, name, url, ...}]
+        channel_urls: Dict[str, str] = {}
+        m = re.search(r'window\.tvChannels\s*=\s*(\[.*?\])\s*;', html, re.S)
+        if m:
+            try:
+                for ch in json.loads(m.group(1)):
+                    if isinstance(ch, dict) and ch.get('id') and ch.get('url'):
+                        channel_urls[str(ch['id'])] = str(ch['url'])
+            except Exception:
+                pass
+
+        seen = set()
+
+        # Parse channel cards (grid view)
+        for card in soup.select('.channel-card'):
+            try:
+                channel_id = card.get('data-id', '')
+                if not channel_id or channel_id in seen:
+                    continue
+                seen.add(channel_id)
+                name = card.get('data-name', '').strip().title()
+                category = card.get('data-categories', '')
+
+                img = card.find('img')
+                logo = img.get('src', '') if img else ''
+
+                channels.append(TVChannel(
+                    id=channel_id,
+                    name=name,
+                    number="",
+                    logo_url=logo,
+                    category=category,
+                    stream_url=channel_urls.get(channel_id, '')
+                ))
+            except:
+                continue
+
+        # Parse channel rows (list view)
+        for row in soup.select('.channel-row'):
+            try:
+                channel_id = row.get('data-id', '')
+                if not channel_id or channel_id in seen:
+                    continue
+                seen.add(channel_id)
+                name = row.get('data-name', '').strip().title()
+                number_el = row.select_one('.channel-number')
+                number = number_el.text.strip() if number_el else ""
+
+                img = row.find('img')
+                logo = img.get('src', '') if img else ""
+
+                # Try to find category from data attribute or parent
+                category = row.get('data-categories', '') or row.get('data-category', '')
+
+                channels.append(TVChannel(
+                    id=channel_id,
+                    name=name,
+                    number=number,
+                    logo_url=logo,
+                    category=category,
+                    stream_url=channel_urls.get(channel_id, '')
+                ))
+            except:
+                continue
+
+        return channels
+    
+    @staticmethod
+    def get_video_stream_url(html: str) -> Optional[str]:
+        """Extract the actual video stream URL from player page"""
+        soup = BeautifulSoup(html, 'html.parser')
+        
+        # Look for iframe with player
+        iframe = soup.find('iframe', {'name': 'Player'}) or soup.find('iframe', src=re.compile(r'player'))
+        if iframe and iframe.get('src'):
+            return urljoin(BASE_URL, iframe['src'])
+        
+        # Look for video sources
+        video = soup.find('video')
+        if video:
+            source = video.find('source')
+            if source and source.get('src'):
+                return urljoin(BASE_URL, source['src'])
+            if video.get('src'):
+                return urljoin(BASE_URL, video['src'])
+        
+        # Check for embedded player data
+        scripts = soup.find_all('script')
+        for script in scripts:
+            if script.string:
+                # Look for m3u8 or mp4 URLs
+                urls = re.findall(r'["\'](https?://[^"\']+\.(?:m3u8|mp4|mkv|avi|mov)[^"\']*)["\']', script.string)
+                if urls:
+                    return urls[0]
+        
+        return None
+    
+    @staticmethod
+    def get_embed_url(video_id: str) -> str:
+        """Get embed URL for a video"""
+        return f"{BASE_URL}/embed.php?vid={video_id}"
+
+
+class ConfigManager:
+    """Manages user configuration"""
+    
+    DEFAULT_CONFIG = {
+        'player': 'mpv',
+        'quality_preference': '1080p',
+        'auto_play': False,
+        'show_thumbnails': True,
+        'items_per_page': 20,
+        'cache_ttl': 300,
+        'language': 'pt-BR',
+        'theme': 'default',
+        'favorites': [],
+        'watch_history': [],
+        'download_path': str(DOWNLOAD_DIR),
+        'download_quality': 'best',
+        'subtitle_lang': 'pt-BR',
+        'auto_skip_intro': False,
+        'continue_watching': True,
+        'audio_output': 'auto',  # auto, alsa, pulse, jack, null, etc.
+        'audio_device': '',      # dispositivo específico (ex: alsa/USB, alsa/HDMI)
+    }
+    
+    def __init__(self):
+        self.config = self.DEFAULT_CONFIG.copy()
+        self.load()
+        self.ensure_download_dir()
+    
+    def ensure_download_dir(self):
+        Path(self.config.get('download_path', DOWNLOAD_DIR)).mkdir(parents=True, exist_ok=True)
+    
+    def load(self):
+        if CONFIG_FILE.exists():
+            try:
+                with open(CONFIG_FILE, 'r') as f:
+                    self.config.update(json.load(f))
+            except:
+                pass
+        self.ensure_download_dir()
+    
+    def save(self):
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(CONFIG_FILE, 'w') as f:
+            json.dump(self.config, f, indent=2)
+    
+    def get(self, key: str, default=None):
+        return self.config.get(key, default)
+    
+    def set(self, key: str, value: Any):
+        self.config[key] = value
+        if key == 'download_path':
+            Path(value).mkdir(parents=True, exist_ok=True)
+        self.save()
+    
+    def reset_to_defaults(self):
+        self.config = self.DEFAULT_CONFIG.copy()
+        self.save()
+
+
+class Banner:
+    """Custom ASCII banner for the application"""
+    
+    BANNER = r"""
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                                                                              ║
+║    ██████╗ ███████╗██████╗ ███████╗██████╗  █████╗ ██████╗ ███████╗██████╗  ║
+║    ██╔══██╗██╔════╝██╔══██╗██╔════╝██╔══██╗██╔══██╗██╔══██╗██╔════╝██╔══██╗ ║
+║    ██████╔╝█████╗  ██████╔╝█████╗  ██████╔╝███████║██████╔╝█████╗  ██████╔╝ ║
+║    ██╔══██╗██╔══╝  ██╔══██╗██╔══╝  ██╔══██╗██╔══██╗██╔══██╗██╔══╝  ██╔══██╗ ║
+║    ██████╔╝███████╗██║  ██║███████╗██║  ██║██║  ██║██║  ██║███████╗██║  ██║ ║
+║    ╚═════╝ ╚══════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝ ║
+║                                                                              ║
+║    ███████╗████████╗ █████╗ ██████╗ ██████╗  ██████╗ ██████╗ ███████╗       ║
+║    ██╔════╝╚══██╔══╝██╔══██╗██╔══██╗██╔══██╗██╔═══██╗██╔══██╗██╔════╝       ║
+║    ███████╗   ██║   ███████║██████╔╝██████╔╝██║   ██║██████╔╝█████╗         ║
+║    ╚════██║   ██║   ██╔══██║██╔═══╝ ██╔══██╗██║   ██║██╔══██╗██╔══╝         ║
+║    ███████║   ██║   ██║  ██║██║     ██║  ██║╚██████╔╝██║  ██║███████╗       ║
+║    ╚══════╝   ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚══════╝       ║
+║                                                                              ║
+║         🎬  Animes • Séries • Novelas • Filmes • Doramas • Desenhos  🎬      ║
+║                    📺  Canais de TV Ao Vivo  📺                              ║
+║                                                                              ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+"""
+    
+    @staticmethod
+    def show():
+        console.print(Banner.BANNER, style="bold cyan")
+        console.print(Align.center("[dim]Terminal Client v2.0 | Powered by Python & Rich[/dim]"))
+        console.print()
+
+
+class InteractiveMenu:
+    """Interactive menu system"""
+    
+    def __init__(self, app):
+        self.app = app
+        self.current_page = 1
+        self.current_category = ""
+        self.search_query = ""
+    
+    def show_main_menu(self) -> str:
+        """Show main menu and return selected action"""
+        options = [
+            ("🎬  Filmes & Séries", "movies"),
+            ("📺  Canais de TV Ao Vivo", "channels"),
+            ("🔍  Buscar Conteúdo", "search"),
+            ("⭐  Favoritos", "favorites"),
+            ("📜  Histórico", "history"),
+            ("📂  Categorias", "categories"),
+            ("👤  Conta / Login", "account"),
+            ("⚙️  Configurações", "settings"),
+            ("🧹  Limpar Cache", "clear_cache"),
+            ("🚪  Sair", "exit")
+        ]
+        
+        console.print(Panel.fit(
+            "[bold cyan]MENU PRINCIPAL[/bold cyan]",
+            border_style="cyan"
+        ))
+        
+        for i, (label, _) in enumerate(options, 1):
+            console.print(f"  [bold]{i}.[/bold] {label}")
+        
+        console.print()
+        choice = Prompt.ask(
+            "Selecione uma opção",
+            choices=[str(i) for i in range(1, len(options)+1)],
+            default="1"
+        )
+        return options[int(choice)-1][1]
+    
+    def show_movies_menu(self) -> str:
+        """Show movies/series submenu"""
+        options = [
+            ("🆕  Novos Lançamentos", "new"),
+            ("🔥  Mais Populares", "popular"),
+            ("🎭  Filmes", "movies"),
+            ("📺  Séries", "series"),
+            ("🎯  Por Categoria", "category"),
+            ("🔍  Buscar Filme/Série", "search"),
+            ("🔙  Voltar", "back")
+        ]
+        
+        console.print(Panel.fit("[bold cyan]FILMES & SÉRIES[/bold cyan]", border_style="cyan"))
+        for i, (label, _) in enumerate(options, 1):
+            console.print(f"  [bold]{i}.[/bold] {label}")
+        
+        choice = Prompt.ask("Opção", choices=[str(i) for i in range(1, len(options)+1)], default="1")
+        return options[int(choice)-1][1]
+    
+    def show_channels_menu(self) -> str:
+        """Show TV channels submenu"""
+        options = [
+            ("📋  Todos os Canais", "all"),
+            ("📂  Por Categoria", "category"),
+            ("🔍  Buscar Canal", "search"),
+            ("⭐  Favoritos", "favorites"),
+            ("🔙  Voltar", "back")
+        ]
+        
+        console.print(Panel.fit("[bold cyan]CANAIS DE TV[/bold cyan]", border_style="cyan"))
+        for i, (label, _) in enumerate(options, 1):
+            console.print(f"  [bold]{i}.[/bold] {label}")
+        
+        choice = Prompt.ask("Opção", choices=[str(i) for i in range(1, len(options)+1)], default="1")
+        return options[int(choice)-1][1]
+    
+    def show_category_selector(self, categories: List[Category], title: str = "CATEGORIAS") -> Optional[str]:
+        """Show category selection menu"""
+        if not categories:
+            console.print("[yellow]Nenhuma categoria disponível[/yellow]")
+            return None
+        
+        console.print(Panel.fit(f"[bold cyan]{title}[/bold cyan]", border_style="cyan"))
+        
+        # Show in columns
+        cols = []
+        for i, cat in enumerate(categories, 1):
+            cols.append(f"[bold]{i:2}.[/bold] {cat.name}")
+        
+        console.print(Columns(cols, equal=True, expand=True))
+        console.print()
+        console.print(f"  [bold]{len(categories)+1}.[/bold] 🔙 Voltar")
+        
+        max_choice = len(categories) + 1
+        choice = Prompt.ask("Selecione", choices=[str(i) for i in range(1, max_choice+1)], default=str(max_choice))
+        
+        if int(choice) == max_choice:
+            return None
+        return categories[int(choice)-1].url
+    
+    def show_video_list(self, videos: List[VideoItem], title: str = "RESULTADOS") -> Optional[VideoItem]:
+        """Display video list and let user select one"""
+        if not videos:
+            console.print("[yellow]Nenhum resultado encontrado[/yellow]")
+            return None
+        
+        while True:
+            console.print(Panel.fit(f"[bold cyan]{title} ({len(videos)} itens)[/bold cyan]", border_style="cyan"))
+            
+            table = Table(box=box.ROUNDED, show_header=True, header_style="bold cyan")
+            table.add_column("#", style="dim", width=4)
+            table.add_column("Título", style="white", min_width=40)
+            table.add_column("Qualidade", style="green", width=10)
+            table.add_column("Tipo", style="yellow", width=8)
+            table.add_column("Info", style="dim", width=25)
+            
+            for i, video in enumerate(videos, 1):
+                vtype = "📺 Série" if video.is_series else "🎬 Filme"
+                if video.is_new:
+                    vtype = "🆕 " + vtype
+                info_parts = []
+                if video.views:
+                    info_parts.append(f"👁 {video.views}")
+                if video.date:
+                    info_parts.append(f"📅 {video.date[:10]}")
+                info = " | ".join(info_parts) if info_parts else ""
+                
+                table.add_row(str(i), video.title[:60], video.quality or "HD", vtype, info)
+            
+            console.print(table)
+            console.print()
+            console.print("  [bold]N[/bold] Próxima página  [bold]P[/bold] Página anterior  [bold]B[/bold] Buscar  [bold]V[/bold] Voltar")
+            
+            choice = Prompt.ask("Selecione um item (número) ou comando", default="v").strip().lower()
+            
+            if choice in ('v', 'voltar', 'back'):
+                return None
+            elif choice in ('n', 'next', 'proxima'):
+                return "next"
+            elif choice in ('p', 'prev', 'anterior'):
+                return "prev"
+            elif choice in ('b', 'buscar', 'search'):
+                return "search"
+            
+            try:
+                idx = int(choice) - 1
+                if 0 <= idx < len(videos):
+                    return videos[idx]
+            except ValueError:
+                pass
+            
+            console.print("[red]Opção inválida[/red]")
+    
+    def show_channel_list(self, channels: List[TVChannel], title: str = "CANAIS") -> Optional[TVChannel]:
+        """Display channel list and let user select one"""
+        if not channels:
+            console.print("[yellow]Nenhum canal encontrado[/yellow]")
+            return None
+        
+        while True:
+            console.print(Panel.fit(f"[bold cyan]{title} ({len(channels)} canais)[/bold cyan]", border_style="cyan"))
+            
+            table = Table(box=box.ROUNDED, show_header=True, header_style="bold cyan")
+            table.add_column("#", style="dim", width=4)
+            table.add_column("Nº", style="yellow", width=5)
+            table.add_column("Canal", style="white", min_width=30)
+            table.add_column("Categoria", style="green", width=20)
+            table.add_column("Logo", style="dim", width=8)
+            
+            for i, ch in enumerate(channels, 1):
+                has_logo = "✓" if ch.logo_url else "✗"
+                table.add_row(str(i), ch.number or "-", ch.name, ch.category or "Geral", has_logo)
+            
+            console.print(table)
+            console.print()
+            console.print("  [bold]N[/bold] Próxima  [bold]P[/bold] Anterior  [bold]B[/bold] Buscar  [bold]V[/bold] Voltar")
+            
+            choice = Prompt.ask("Selecione", default="v").strip().lower()
+            
+            if choice in ('v', 'voltar', 'back'):
+                return None
+            elif choice in ('n', 'next', 'proxima'):
+                return "next"
+            elif choice in ('p', 'prev', 'anterior'):
+                return "prev"
+            elif choice in ('b', 'buscar', 'search'):
+                return "search"
+            
+            try:
+                idx = int(choice) - 1
+                if 0 <= idx < len(channels):
+                    return channels[idx]
+            except ValueError:
+                pass
+            
+            console.print("[red]Opção inválida[/red]")
+    
+    def get_search_query(self) -> str:
+        """Get search query from user"""
+        console.print(Panel.fit("[bold cyan]BUSCAR[/bold cyan]", border_style="cyan"))
+        query = Prompt.ask("Digite sua busca").strip()
+        return query
+    
+    def show_player_selection(self) -> str:
+        """Let user select video player"""
+        console.print(Panel.fit("[bold cyan]SELECIONAR PLAYER[/bold cyan]", border_style="cyan"))
+        for i, player in enumerate(PLAYERS, 1):
+            console.print(f"  [bold]{i}.[/bold] {player}")
+        console.print(f"  [bold]{len(PLAYERS)+1}.[/bold] Outro (digitar comando)")
+        
+        choice = Prompt.ask("Player", choices=[str(i) for i in range(1, len(PLAYERS)+2)], default="1")
+        idx = int(choice) - 1
+        if idx < len(PLAYERS):
+            return PLAYERS[idx]
+        return Prompt.ask("Comando do player personalizado")
+    
+    def show_account_menu(self) -> str:
+        """Show account management menu"""
+        if self.app.session_manager.logged_in:
+            options = [
+                ("👤  Perfil", "profile"),
+                ("⭐  Meus Favoritos", "favorites"),
+                ("📜  Histórico", "history"),
+                ("🚪  Logout", "logout"),
+                ("🔙  Voltar", "back")
+            ]
+        else:
+            options = [
+                ("🔐  Login", "login"),
+                ("📝  Registrar", "register"),
+                ("🔙  Voltar", "back")
+            ]
+        
+        console.print(Panel.fit("[bold cyan]CONTA[/bold cyan]", border_style="cyan"))
+        if self.app.session_manager.logged_in:
+            console.print(f"  [green]Logado como: {self.app.session_manager.username}[/green]")
+        else:
+            console.print("  [yellow]Não logado[/yellow]")
+        console.print()
+        
+        for i, (label, _) in enumerate(options, 1):
+            console.print(f"  [bold]{i}.[/bold] {label}")
+        
+        choice = Prompt.ask("Opção", choices=[str(i) for i in range(1, len(options)+1)], default="1")
+        return options[int(choice)-1][1]
+    
+    def show_settings_menu(self) -> str:
+        """Show settings menu"""
+        cfg = self.app.config
+        options = [
+            (f"🎮  Player: {cfg.get('player')}", "player"),
+            (f"📊  Qualidade preferida: {cfg.get('quality_preference')}", "quality"),
+            (f"🔢  Itens por página: {cfg.get('items_per_page')}", "per_page"),
+            (f"⚡  Auto-play: {'Sim' if cfg.get('auto_play') else 'Não'}", "autoplay"),
+            (f"🖼️  Mostrar thumbnails: {'Sim' if cfg.get('show_thumbnails') else 'Não'}", "thumbs"),
+            (f"🌐  Idioma: {cfg.get('language')}", "language"),
+            ("🔙  Voltar", "back")
+        ]
+        
+        console.print(Panel.fit("[bold cyan]CONFIGURAÇÕES[/bold cyan]", border_style="cyan"))
+        for i, (label, _) in enumerate(options, 1):
+            console.print(f"  [bold]{i}.[/bold] {label}")
+        
+        choice = Prompt.ask("Opção", choices=[str(i) for i in range(1, len(options)+1)], default="1")
+        return options[int(choice)-1][1]
+
+
+class RedeCanaisApp:
+    """Main application class"""
+    
+    def __init__(self):
+        self.session_manager = SessionManager()
+        self.cache = CacheManager()
+        self.config = ConfigManager()
+        self.parser = RedeCanaisParser()
+        self.menu = InteractiveMenu(self)
+        self.running = True
+        
+        # Current state
+        self.current_videos: List[VideoItem] = []
+        self.current_channels: List[TVChannel] = []
+        self.current_categories: List[Category] = []
+        self.current_page = 1
+        self.last_url = ""
+    
+    def fetch_page(self, url: str, use_cache: bool = True) -> Optional[str]:
+        """Fetch a page with caching"""
+        # Check cache first
+        if use_cache:
+            cached = self.cache.get(url)
+            if cached:
+                return cached
+        
+        try:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+                transient=True
+            ) as progress:
+                task = progress.add_task(f"Carregando {url}...", total=None)
+                resp = self.session_manager.session.get(url, timeout=30)
+                resp.raise_for_status()
+                progress.update(task, completed=True)
+            
+            html = resp.text
+            if use_cache:
+                self.cache.set(url, html)
+            return html
+        except Exception as e:
+            console.print(f"[red]Erro ao carregar página: {e}[/red]")
+            return None
+    
+    def fetch_videos(self, url: str, page: int = 1) -> List[VideoItem]:
+        """Fetch and parse video list from URL"""
+        if page > 1:
+            # Handle pagination
+            if '?' in url:
+                url = f"{url}&page={page}"
+            else:
+                url = f"{url}?page={page}"
+        
+        html = self.fetch_page(url)
+        if not html:
+            return []
+
+        videos = self.parser.parse_video_list(html)
+        if not videos:
+            # search.php uses a different layout (div.listagem)
+            videos = self.parser.parse_search_results(html)
+        self.current_categories = self.parser.parse_categories(html)
+        return videos
+    
+    def fetch_channels(self, url: str = None) -> List[TVChannel]:
+        """Fetch and parse TV channels"""
+        if url is None:
+            url = f"{BASE_URL}/canais-de-tv/"
+        
+        html = self.fetch_page(url)
+        if not html:
+            return []
+        
+        channels = self.parser.parse_tv_channels(html)
+        return channels
+    
+    def get_video_stream(self, video: VideoItem) -> Optional[str]:
+        """Get the actual stream URL (m3u8/mp4) by calling the player's resolve API"""
+        # Try direct video page first to get iframe
+        html = self.fetch_page(video.url, use_cache=False)
+        if not html:
+            return None
+            
+        soup = BeautifulSoup(html, 'html.parser')
+        # Find the player iframe
+        iframe = soup.find('iframe', {'name': 'Player'}) or soup.find('iframe', src=re.compile(r'player|server'))
+        if not iframe or not iframe.get('src'):
+            return None
+            
+        player_url = iframe['src']
+        if not player_url.startswith('http'):
+            player_url = urljoin(BASE_URL, player_url)
+        
+        # Extract video ID and audio from player URL
+        # Format: /player3/server.php?categoria=vod&server=XT&subfolder=movie&vid=xxx.mp4&audio=dub
+        vid_match = re.search(r'[?&]vid=([^&]+)', player_url)
+        audio_match = re.search(r'[?&]audio=([^&]+)', player_url)
+        
+        if not vid_match:
+            return None
+        
+        vid = vid_match.group(1)
+        audio = audio_match.group(1) if audio_match else 'dub'
+        
+        # Call the resolve API (same as JavaScript does)
+        resolve_url = f"{BASE_URL}/player3/server.php?action=resolve&vid={vid}&audio={audio}"
+        
+        try:
+            # Use session with same-origin credentials
+            resp = self.session_manager.session.get(
+                resolve_url, 
+                timeout=15,
+                headers={
+                    'Referer': player_url,
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Accept': 'application/json, text/javascript, */*; q=0.01',
+                }
+            )
+            
+            if resp.status_code == 200:
+                data = resp.json()
+                # API returns 'src' not 'url'
+                stream_url = data.get('src') or data.get('url')
+                if data.get('ok') and stream_url:
+                    # Ensure absolute URL
+                    if not stream_url.startswith('http'):
+                        stream_url = urljoin(BASE_URL, stream_url)
+                    return stream_url
+        except Exception as e:
+            console.print(f"[dim]Resolve API failed: {e}[/dim]")
+        
+        # Fallback: return player URL (mpv/VLC might handle it)
+        return player_url
+    
+    def get_stream_headers(self) -> Dict[str, str]:
+        """Get headers needed for stream access (cookies, referer, user-agent)"""
+        cookies = self.session_manager.session.cookies.get_dict()
+        cookie_header = '; '.join([f"{k}={v}" for k, v in cookies.items()])
+        
+        return {
+            'User-Agent': USER_AGENT,
+            'Referer': BASE_URL + '/',
+            'Origin': BASE_URL,
+            'Cookie': cookie_header,
+        }
+    
+    def play_video(self, video: VideoItem):
+        """Play video using external player with proper headers"""
+        console.print(f"[cyan]Obtendo player para: {video.title}[/cyan]")
+        
+        player_url = self.get_video_stream(video)
+        if not player_url:
+            console.print("[red]Não foi possível obter o link do player[/red]")
+            console.print("[yellow]Tentando abrir a página no navegador...[/yellow]")
+            self.open_in_browser(video.url)
+            return
+        
+        player = self.config.get('player', 'mpv')
+        console.print(f"[green]▶ Reproduzindo com {player}[/green]")
+        console.print(f"[dim]Player URL: {player_url}[/dim]")
+
+        # Add to history
+        self.add_to_history(video)
+
+        if player == 'navegador':
+            self.open_in_browser(video.url)
+            return
+
+        # Get headers for authentication
+        headers = self.get_stream_headers()
+
+        # Salva cookies em arquivo Netscape para o player
+        cookie_file = self._save_cookies_netscape(self.session_manager.session.cookies.get_dict())
+
+        try:
+            # Build player command with headers + cookies
+            player_cmd = self._build_player_command(player, player_url, headers, cookie_file=cookie_file)
+
+            try:
+                console.print(f"[dim]Comando: {' '.join(player_cmd)}[/dim]")
+                run_subprocess(player_cmd, check=True)
+            except subprocess.CalledProcessError as e:
+                console.print(f"[red]Erro ao iniciar {player} (código {e.returncode}). Tentando fallback...[/red]")
+                self.try_fallback_players(player_url, headers, cookie_file=cookie_file)
+            except FileNotFoundError:
+                console.print(f"[red]Player {player} não encontrado. Tentando alternativas...[/red]")
+                self.try_fallback_players(player_url, headers, cookie_file=cookie_file)
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Reprodução interrompida[/yellow]")
+        finally:
+            if cookie_file:
+                try:
+                    os.unlink(cookie_file)
+                except Exception:
+                    pass
+    
+    def get_channel_stream(self, channel: TVChannel) -> Optional[Tuple[str, str, Dict[str, str]]]:
+        """Resolve a live channel's HLS stream.
+
+        Flow (as the site's own JS does):
+          1. GET channel.stream_url (redeflixapi.../canal/<id>) -> follows redirect
+          2. find player iframe (/playerkys/index.php?channel=<id>)
+          3. GET player page -> extract window.__RF_INITIAL_CONFIG (liveTicket)
+          4. GET /canal-source.php?channel=<id> with X-RF-Live-Ticket header -> JSON {"url": m3u8}
+
+        Returns (stream_url, player_url_for_referer, cookies_dict) or None.
+        """
+        sess = self.session_manager.session
+        start_url = channel.stream_url or f"https://redeflixapi.click/canal/{channel.id}"
+
+        try:
+            # 1. Channel page (redirects to the active API domain)
+            r = sess.get(start_url, timeout=30, headers={'Referer': f'{BASE_URL}/canais-de-tv/'})
+            r.raise_for_status()
+            parsed = urlparse(r.url)
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+
+            # 2. Find the player iframe
+            soup = BeautifulSoup(r.text, 'html.parser')
+            iframe = soup.find('iframe', id='rf-channel-frame') or soup.find('iframe', src=re.compile(r'playerkys|player'))
+            if not iframe or not iframe.get('src'):
+                # Maybe the stream is directly on this page
+                direct = self.parser.get_video_stream_url(r.text)
+                return (direct, r.url, sess.cookies.get_dict()) if direct else None
+            player_url = urljoin(r.url, iframe['src'])
+
+            # 3. Player page -> live ticket
+            r2 = sess.get(player_url, timeout=30, headers={'Referer': r.url})
+            r2.raise_for_status()
+            m = re.search(r'window\.__RF_INITIAL_CONFIG\s*=\s*(\{.*?\})\s*;', r2.text, re.S)
+            if not m:
+                direct = self.parser.get_video_stream_url(r2.text)
+                return (direct, player_url, sess.cookies.get_dict()) if direct else None
+            cfg = json.loads(m.group(1))
+            ticket = cfg.get('liveTicket', '')
+            ch_id = cfg.get('channel', channel.id)
+
+            # 4. Resolve API -> m3u8 URL
+            api_url = f"{origin}/canal-source.php?channel={quote_plus(ch_id)}"
+            r3 = sess.get(api_url, timeout=30, headers={
+                'Accept': 'application/json',
+                'X-RF-Live-Ticket': ticket,
+                'X-Requested-With': 'XMLHttpRequest',
+                'Referer': player_url,
+            })
+            if r3.status_code == 200:
+                data = r3.json()
+                stream = data.get('url') or data.get('src')
+                if stream:
+                    if not stream.startswith('http'):
+                        stream = urljoin(origin + '/', stream)
+                    # Cookies coletados durante todo o fluxo (essenciais pro HLS)
+                    return stream, player_url, sess.cookies.get_dict()
+        except Exception as e:
+            console.print(f"[dim]Resolve do canal falhou: {e}[/dim]")
+
+        return None
+
+    def _build_stream_headers(self, referer: str, cookies: Dict[str, str]) -> Dict[str, str]:
+        """Build headers needed to access HLS streams (cookies are critical)."""
+        cookie_header = '; '.join(f"{k}={v}" for k, v in cookies.items()) if cookies else ''
+        headers = {
+            'User-Agent': USER_AGENT,
+            'Referer': referer,
+            'Origin': f"{urlparse(referer).scheme}://{urlparse(referer).netloc}",
+        }
+        if cookie_header:
+            headers['Cookie'] = cookie_header
+        return headers
+
+    def play_channel(self, channel: TVChannel):
+        """Play live TV channel"""
+        console.print(f"[cyan]Obtendo stream de {channel.name}...[/cyan]")
+
+        result = self.get_channel_stream(channel)
+        channel_page = f"{BASE_URL}/canais-de-tv/?canal={channel.id}"
+
+        if not result:
+            console.print("[yellow]Não foi possível obter o stream direto. Abrindo no navegador...[/yellow]")
+            self.open_in_browser(channel_page)
+            return
+
+        stream_url, player_url, cookies = result
+        player = self.config.get('player', 'mpv')
+        console.print(f"[green]▶ Assistindo {channel.name} ({channel.number})[/green]")
+        console.print(f"[dim]Stream: {stream_url[:100]}[/dim]")
+
+        if player == 'navegador':
+            self.open_in_browser(player_url)
+            return
+
+        headers = self._build_stream_headers(player_url, cookies)
+
+        # Salva cookies em arquivo Netscape (formato que mpv e yt-dlp leem)
+        cookie_file = self._save_cookies_netscape(cookies)
+
+        try:
+            # Tentativa 1: mpv/VLC direto com headers + arquivo de cookies
+            try:
+                cmd = self._build_player_command(player, stream_url, headers, cookie_file=cookie_file, is_live=True)
+                run_subprocess(cmd, check=True)
+                return
+            except Exception as e:
+                console.print(f"[yellow]Player {player} falhou ({e}).[/yellow]")
+
+            # Tentativa 2: yt-dlp para resolver o stream (lida com cookies/headers/403)
+            ytdlp_url = self._resolve_with_ytdlp(stream_url, headers, cookie_file=cookie_file)
+            if ytdlp_url:
+                console.print(f"[dim]yt-dlp resolveu o stream real.[/dim]")
+                try:
+                    cmd = self._build_player_command(player, ytdlp_url, headers, cookie_file=cookie_file, is_live=True)
+                    run_subprocess(cmd, check=True)
+                    return
+                except Exception as e:
+                    console.print(f"[yellow]Falha após yt-dlp ({e}).[/yellow]")
+
+            # Tentativa 3: fallback players
+            self.try_fallback_players(stream_url, headers, cookie_file=cookie_file, is_live=True)
+
+        finally:
+            # Limpa arquivo temporário de cookies
+            if cookie_file:
+                try:
+                    os.unlink(cookie_file)
+                except Exception:
+                    pass
+
+    def _save_cookies_netscape(self, cookies: Dict[str, str]) -> Optional[str]:
+        """Salva cookies em arquivo temporário no formato Netscape (lido por mpv/yt-dlp).
+
+        Retorna o caminho do arquivo ou None se não houver cookies.
+        """
+        if not cookies:
+            return None
+        try:
+            import tempfile
+            fd, path = tempfile.mkstemp(suffix='.txt', prefix='rc_cookies_')
+            with os.fdopen(fd, 'w') as f:
+                f.write("# Netscape HTTP Cookie File\n")
+                f.write("# https://curl.haxx.se/docs/http-cookies.html\n")
+                f.write("# generated by redecanais-cli\n")
+                for domain in ('.redeflixapi.cfd', 'redeflixapi.cfd', '.redecanaisby.icu', 'redecanaisby.icu'):
+                    for k, v in cookies.items():
+                        f.write(f"{domain}\tTRUE\t/\tFALSE\t0\t{k}\t{v}\n")
+            return path
+        except Exception:
+            return None
+
+    def _build_player_command(
+        self,
+        player: str,
+        url: str,
+        headers: Dict[str, str],
+        cookie_file: Optional[str] = None,
+        is_live: bool = False,
+    ) -> List[str]:
+        """Build player command with proper headers and cookies for mpv/VLC"""
+        cmd = player.split()
+
+        if 'mpv' in cmd[0]:
+            # mpv: --no-ytdl (força leitor nativo, evita yt-dlp hook com 403)
+            # --user-agent / --referrer são opções nativas do mpv
+            cmd.append('--no-ytdl')
+            if 'User-Agent' in headers and headers['User-Agent']:
+                cmd.append(f"--user-agent={headers['User-Agent']}")
+            if 'Referer' in headers and headers['Referer']:
+                cmd.append(f"--referrer={headers['Referer']}")
+            # Outros headers via --http-header-fields (um por header)
+            extra_headers = {k: v for k, v in headers.items()
+                           if k not in ('User-Agent', 'Referer') and v}
+            for k, v in extra_headers.items():
+                cmd.append(f'--http-header-fields={k}: {v}')
+            if cookie_file:
+                cmd.append(f'--cookies={cookie_file}')
+
+            if is_live:
+                # Cache específico para HLS ao vivo
+                cmd.append('--cache=yes')
+                cmd.append('--cache-secs=10')
+                # Mostra informações do stream na tela
+                cmd.append('--term-playing-msg=${media-title} | ${width}x${height} | ${audio-codec} | ${video-codec}')
+            else:
+                # Para filmes e séries: mostrar info de códigocs
+                cmd.append('--term-playing-msg=${media-title} | ${width}x${height} | ${audio-codec} | ${video-codec}')
+
+            # Opções de áudio para TODOS os tipos (filmes, séries e canais ao vivo):
+            # --hwdec=no evita problemas de hardware decoding que causam falta de áudio
+            # --audio-channels=stereo força áudio estéreo compatível
+            cmd.append('--hwdec=no')
+            cmd.append('--audio-channels=stereo')
+
+            # Configuração de output de áudio (do config do usuário)
+            audio_output = self.config.get('audio_output', 'auto')
+            audio_device = self.config.get('audio_device', '')
+            if audio_output and audio_output != 'auto':
+                cmd.append(f'--ao={audio_output}')
+            if audio_device:
+                cmd.append(f'--audio-device={audio_device}')
+
+            cmd.append(url)
+        elif 'vlc' in cmd[0]:
+            if 'User-Agent' in headers and headers['User-Agent']:
+                cmd.extend(['--http-user-agent', headers['User-Agent']])
+            if 'Referer' in headers and headers['Referer']:
+                cmd.extend(['--http-referrer', headers['Referer']])
+            if 'Cookie' in headers and headers['Cookie']:
+                cmd.extend(['--http-cookie', headers['Cookie']])
+            if cookie_file:
+                cmd.extend(['--cookies-file', cookie_file])
+            if is_live:
+                cmd.extend(['--network-caching=1000'])
+            cmd.append(url)
+        else:
+            # Generic player
+            cmd.append(url)
+
+        return cmd
+
+    def detect_audio_devices(self) -> List[Tuple[str, str]]:
+        """Detecta dispositivos de áudio disponíveis via aplay (ALSA).
+
+        Retorna lista de (descricao, device_string) para usar com --audio-device.
+        """
+        devices: List[Tuple[str, str]] = []
+        try:
+            result = subprocess.run(['aplay', '-l'], capture_output=True, text=True, timeout=5)
+            output = result.stdout
+            for line in output.splitlines():
+                line = line.strip()
+                if 'dispositivo' in line and ':' in line:
+                    # Ex: placa 0: NVidia [HDA NVidia], dispositivo 3: HDMI 0 [HDMI 0]
+                    parts = line.split('dispositivo')
+                    if len(parts) >= 2:
+                        card_info = parts[0].strip()
+                        dev_info = parts[1].strip()
+                        dev_num = dev_info.split(':')[0].strip()
+                        name = f"{card_info} (dispositivo {dev_num})"
+                        devices.append((name, f'alsa/hw:{dev_num}'))
+        except Exception:
+            pass
+        return devices
+
+    def try_fallback_players(
+        self,
+        url: str,
+        headers: Dict[str, str] = None,
+        cookie_file: Optional[str] = None,
+        is_live: bool = False,
+    ):
+        """Try alternative players with headers and cookies"""
+        if headers is None:
+            headers = self._build_stream_headers('', self.session_manager.session.cookies.get_dict())
+
+        for player in PLAYERS:
+            if player == self.config.get('player'):
+                continue
+            if player == 'navegador':
+                self.open_in_browser(url)
+                return
+            try:
+                cmd = self._build_player_command(player, url, headers, cookie_file=cookie_file, is_live=is_live)
+                run_subprocess(cmd, check=True)
+                return
+            except:
+                continue
+        console.print("[red]Nenhum player funcionou. Verifique se mpv ou vlc estão instalados.[/red]")
+
+    def _resolve_with_ytdlp(
+        self,
+        url: str,
+        headers: Dict[str, str],
+        cookie_file: Optional[str] = None,
+    ) -> Optional[str]:
+        """Use yt-dlp to extract the real playable URL from a protected HLS stream.
+
+        yt-dlp handles cookies, referer, origin, and signed URLs much better
+        than raw mpv/VLC when the server returns 403/400.
+        """
+        try:
+            import yt_dlp  # type: ignore
+        except ImportError:
+            console.print("[dim]yt-dlp não instalado. Pulando resolução avançada.[/dim]")
+            return None
+
+        ydl_opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'format': 'best',
+            'extract_flat': False,
+            'http_headers': {
+                'User-Agent': headers.get('User-Agent', USER_AGENT),
+                'Referer': headers.get('Referer', ''),
+                'Origin': headers.get('Origin', ''),
+            },
+        }
+        if cookie_file:
+            ydl_opts['cookiefile'] = cookie_file
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if isinstance(info, dict):
+                    direct = info.get('url')
+                    if direct:
+                        return direct
+                    formats = info.get('formats', [])
+                    if formats:
+                        for f in sorted(formats, key=lambda x: (x.get('height') or 0, x.get('tbr') or 0), reverse=True):
+                            if f.get('url'):
+                                return f['url']
+        except Exception as e:
+            console.print(f"[dim]yt-dlp não conseguiu resolver: {e}[/dim]")
+
+        return None
+    
+    def open_in_browser(self, url: str):
+        """Open URL in default browser"""
+        import webbrowser
+        webbrowser.open(url)
+    
+    def add_to_history(self, video: VideoItem):
+        """Add video to watch history"""
+        history = self.config.get('watch_history', [])
+        # Remove if already exists
+        history = [h for h in history if h.get('id') != video.id]
+        # Add to front
+        history.insert(0, video.to_dict())
+        # Keep only last 50
+        self.config.set('watch_history', history[:50])
+    
+    def add_to_favorites(self, video: VideoItem):
+        """Add video to favorites"""
+        favorites = self.config.get('favorites', [])
+        if not any(f.get('id') == video.id for f in favorites):
+            favorites.append(video.to_dict())
+            self.config.set('favorites', favorites)
+            console.print("[green]✓ Adicionado aos favoritos[/green]")
+        else:
+            console.print("[yellow]Já está nos favoritos[/yellow]")
+    
+    def remove_from_favorites(self, video_id: str):
+        """Remove video from favorites"""
+        favorites = self.config.get('favorites', [])
+        favorites = [f for f in favorites if f.get('id') != video_id]
+        self.config.set('favorites', favorites)
+        console.print("[green]✓ Removido dos favoritos[/green]")
+    
+    def get_favorites(self) -> List[VideoItem]:
+        """Get favorite videos"""
+        favorites = self.config.get('favorites', [])
+        return [VideoItem.from_dict(f) for f in favorites]
+    
+    def get_history(self) -> List[VideoItem]:
+        """Get watch history"""
+        history = self.config.get('watch_history', [])
+        return [VideoItem.from_dict(h) for h in history]
+    
+    def search(self, query: str) -> List[VideoItem]:
+        """Search for videos"""
+        url = f"{BASE_URL}/search.php?keywords={quote_plus(query)}"
+        return self.fetch_videos(url)
+    
+    def search_channels(self, query: str) -> List[TVChannel]:
+        """Search for channels"""
+        all_channels = self.fetch_channels()
+        query_lower = query.lower()
+        return [ch for ch in all_channels if query_lower in ch.name.lower() or query_lower in ch.category.lower()]
+    
+    def handle_login(self):
+        """Handle login flow"""
+        console.print(Panel.fit("[bold cyan]LOGIN[/bold cyan]", border_style="cyan"))
+        username = Prompt.ask("Usuário ou E-mail")
+        password = getpass.getpass("Senha: ")
+        
+        with Progress(SpinnerColumn(), TextColumn("Fazendo login..."), console=console, transient=True) as progress:
+            task = progress.add_task("", total=None)
+            success = self.session_manager.login(username, password)
+        
+        if success:
+            console.print("[green]✓ Login realizado com sucesso![/green]")
+        else:
+            console.print("[red]✗ Falha no login. Verifique suas credenciais.[/red]")
+    
+    def handle_settings(self, option: str):
+        """Handle settings changes"""
+        if option == "player":
+            player = self.menu.show_player_selection()
+            self.config.set('player', player)
+            console.print(f"[green]Player definido para: {player}[/green]")
+        elif option == "quality":
+            qualities = ["4K", "1080p", "720p", "480p", "Auto"]
+            console.print("Qualidades: " + ", ".join(f"[bold]{i+1}.[/bold] {q}" for i, q in enumerate(qualities)))
+            choice = Prompt.ask("Escolha", choices=[str(i) for i in range(1, len(qualities)+1)], default="5")
+            self.config.set('quality_preference', qualities[int(choice)-1])
+        elif option == "per_page":
+            try:
+                val = int(Prompt.ask("Itens por página", default=str(self.config.get('items_per_page'))))
+                if 5 <= val <= 100:
+                    self.config.set('items_per_page', val)
+            except ValueError:
+                console.print("[red]Valor inválido[/red]")
+        elif option == "autoplay":
+            self.config.set('auto_play', not self.config.get('auto_play'))
+            console.print(f"[green]Auto-play: {'Ativado' if self.config.get('auto_play') else 'Desativado'}[/green]")
+        elif option == "thumbs":
+            self.config.set('show_thumbnails', not self.config.get('show_thumbnails'))
+            console.print(f"[green]Thumbnails: {'Ativado' if self.config.get('show_thumbnails') else 'Desativado'}[/green]")
+        elif option == "language":
+            langs = ["pt-BR", "en-US", "es-ES"]
+            choice = Prompt.ask("Idioma", choices=[str(i) for i in range(1, len(langs)+1)], default="1")
+            self.config.set('language', langs[int(choice)-1])
+    
+    def run_movies_flow(self):
+        """Handle movies/series browsing"""
+        while True:
+            action = self.menu.show_movies_menu()
+            
+            if action == "back":
+                break
+            elif action == "new":
+                self.current_videos = self.fetch_videos(f"{BASE_URL}/newvideos.html")
+                self.last_url = f"{BASE_URL}/newvideos.html"
+            elif action == "popular":
+                self.current_videos = self.fetch_videos(f"{BASE_URL}/topvideos.html")
+                self.last_url = f"{BASE_URL}/topvideos.html"
+            elif action == "movies":
+                self.current_videos = self.fetch_videos(f"{BASE_URL}/browse-filmes-videos-1-date.html")
+                self.last_url = f"{BASE_URL}/browse-filmes-videos-1-date.html"
+            elif action == "series":
+                self.current_videos = self.fetch_videos(f"{BASE_URL}/browse-series-videos-1-date.html")
+                self.last_url = f"{BASE_URL}/browse-series-videos-1-date.html"
+            elif action == "category":
+                if not self.current_categories:
+                    # Fetch home to get categories
+                    html = self.fetch_page(BASE_URL)
+                    if html:
+                        self.current_categories = self.parser.parse_categories(html)
+                
+                url = self.menu.show_category_selector(self.current_categories, "CATEGORIAS DE FILMES/SÉRIES")
+                if url:
+                    self.current_videos = self.fetch_videos(url)
+                    self.last_url = url
+                continue
+            elif action == "search":
+                query = self.menu.get_search_query()
+                if query:
+                    self.current_videos = self.search(query)
+                    self.current_page = 1
+                
+            self.current_page = 1
+            self.browse_videos()
+    
+    def run_channels_flow(self):
+        """Handle TV channels browsing"""
+        while True:
+            action = self.menu.show_channels_menu()
+            
+            if action == "back":
+                break
+            elif action == "all":
+                self.current_channels = self.fetch_channels()
+            elif action == "category":
+                # Fetch channels page to get categories
+                html = self.fetch_page(f"{BASE_URL}/canais-de-tv/")
+                if html:
+                    self.current_categories = self.parser.parse_categories(html)
+                
+                url = self.menu.show_category_selector(self.current_categories, "CATEGORIAS DE CANAIS")
+                if url:
+                    self.current_channels = self.fetch_channels(url)
+                continue
+            elif action == "search":
+                query = self.menu.get_search_query()
+                if query:
+                    self.current_channels = self.search_channels(query)
+                continue
+            elif action == "favorites":
+                # TODO: Implement channel favorites
+                console.print("[yellow]Favoritos de canais não implementado ainda[/yellow]")
+                continue
+            
+            self.browse_channels()
+    
+    def browse_videos(self):
+        """Browse video list with pagination"""
+        while self.current_videos:
+            result = self.menu.show_video_list(self.current_videos, "FILMES & SÉRIES")
+            
+            if result is None:
+                break
+            elif result == "next":
+                self.current_page += 1
+                self.current_videos = self.fetch_videos(self.last_url, self.current_page)
+            elif result == "prev":
+                if self.current_page > 1:
+                    self.current_page -= 1
+                    self.current_videos = self.fetch_videos(self.last_url, self.current_page)
+            elif result == "search":
+                query = self.menu.get_search_query()
+                if query:
+                    self.current_videos = self.search(query)
+                    self.current_page = 1
+            elif isinstance(result, VideoItem):
+                # Show video options
+                self.handle_video_selection(result)
+    
+    def browse_channels(self):
+        """Browse channel list"""
+        while self.current_channels:
+            result = self.menu.show_channel_list(self.current_channels, "CANAIS DE TV")
+            
+            if result is None:
+                break
+            elif result == "next":
+                console.print("[yellow]Paginação de canais não implementada[/yellow]")
+            elif result == "prev":
+                console.print("[yellow]Paginação de canais não implementada[/yellow]")
+            elif result == "search":
+                query = self.menu.get_search_query()
+                if query:
+                    self.current_channels = self.search_channels(query)
+            elif isinstance(result, TVChannel):
+                self.play_channel(result)
+    
+    def handle_video_selection(self, video: VideoItem):
+        """Handle actions for selected video"""
+        while True:
+            console.print(Panel.fit(f"[bold]{video.title}[/bold]", border_style="cyan"))
+            console.print(f"  [bold]1.[/bold] ▶ Assistir")
+            console.print(f"  [bold]2.[/bold] ⭐ Adicionar aos favoritos")
+            console.print(f"  [bold]3.[/bold] 🌐 Abrir no navegador")
+            console.print(f"  [bold]4.[/bold] 📋 Copiar link")
+            console.print(f"  [bold]5.[/bold] 🔙 Voltar")
+            
+            choice = Prompt.ask("Ação", choices=["1", "2", "3", "4", "5"], default="1")
+            
+            if choice == "1":
+                self.play_video(video)
+            elif choice == "2":
+                self.add_to_favorites(video)
+            elif choice == "3":
+                self.open_in_browser(video.url)
+            elif choice == "4":
+                import pyperclip
+                try:
+                    pyperclip.copy(video.url)
+                    console.print("[green]Link copiado para a área de transferência[/green]")
+                except:
+                    console.print(f"[dim]Link: {video.url}[/dim]")
+            elif choice == "5":
+                break
+    
+    def run_search_flow(self):
+        """Handle search"""
+        query = self.menu.get_search_query()
+        if not query:
+            return
+        
+        self.current_videos = self.search(query)
+        self.current_page = 1
+        self.browse_videos()
+    
+    def run_favorites_flow(self):
+        """Show favorites"""
+        favorites = self.get_favorites()
+        if not favorites:
+            console.print("[yellow]Nenhum favorito salvo[/yellow]")
+            return
+        
+        self.current_videos = favorites
+        self.browse_videos()
+    
+    def run_history_flow(self):
+        """Show watch history"""
+        history = self.get_history()
+        if not history:
+            console.print("[yellow]Histórico vazio[/yellow]")
+            return
+        
+        self.current_videos = history
+        self.browse_videos()
+    
+    def run_categories_flow(self):
+        """Browse by categories"""
+        html = self.fetch_page(BASE_URL)
+        if html:
+            self.current_categories = self.parser.parse_categories(html)
+        
+        url = self.menu.show_category_selector(self.current_categories, "TODAS AS CATEGORIAS")
+        if url:
+            self.current_videos = self.fetch_videos(url)
+            self.last_url = url
+            self.current_page = 1
+            self.browse_videos()
+    
+    def run_account_flow(self):
+        """Handle account management"""
+        while True:
+            action = self.menu.show_account_menu()
+            
+            if action == "back":
+                break
+            elif action == "login":
+                self.handle_login()
+            elif action == "logout":
+                self.session_manager.logout()
+                console.print("[green]Logout realizado[/green]")
+            elif action == "profile":
+                console.print(Panel.fit(
+                    f"[bold]Usuário:[/bold] {self.session_manager.username}\n"
+                    f"[bold]Status:[/bold] {'Logado' if self.session_manager.logged_in else 'Deslogado'}",
+                    title="Perfil", border_style="cyan"
+                ))
+            elif action == "favorites":
+                self.run_favorites_flow()
+            elif action == "history":
+                self.run_history_flow()
+    
+    def run_settings_flow(self):
+        """Handle settings"""
+        while True:
+            action = self.menu.show_settings_menu()
+            
+            if action == "back":
+                break
+            self.handle_settings(action)
+    
+    def run(self):
+        """Main application loop"""
+        # Show banner
+        console.clear()
+        Banner.show()
+        
+        # Check for updates/notifications
+        if not self.session_manager.logged_in:
+            console.print("[dim]Dica: Faça login para acessar favoritos e histórico[/dim]\n")
+        
+        while self.running:
+            try:
+                action = self.menu.show_main_menu()
+                
+                if action == "exit":
+                    console.print("[cyan]Obrigado por usar o RedeCanais CLI! 👋[/cyan]")
+                    self.running = False
+                elif action == "movies":
+                    self.run_movies_flow()
+                elif action == "channels":
+                    self.run_channels_flow()
+                elif action == "search":
+                    self.run_search_flow()
+                elif action == "favorites":
+                    self.run_favorites_flow()
+                elif action == "history":
+                    self.run_history_flow()
+                elif action == "categories":
+                    self.run_categories_flow()
+                elif action == "account":
+                    self.run_account_flow()
+                elif action == "settings":
+                    self.run_settings_flow()
+                elif action == "clear_cache":
+                    self.cache.clear()
+                    console.print("[green]Cache limpo[/green]")
+                
+                if self.running:
+                    console.print()
+                    Prompt.ask("[dim]Pressione Enter para continuar[/dim]", default="")
+                    console.clear()
+                    Banner.show()
+                    
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Interrompido pelo usuário[/yellow]")
+                if Confirm.ask("Sair do programa?"):
+                    self.running = False
+            except Exception as e:
+                console.print(f"[red]Erro inesperado: {e}[/red]")
+                import traceback
+                console.print(traceback.format_exc())
+
+
+def main():
+    """Entry point"""
+    # Simple CLI args
+    if "--version" in sys.argv:
+        print("RedeCanais CLI v2.1 | https://redecanaisby.icu | Linux/macOS/Windows")
+        sys.exit(0)
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print("RedeCanais CLI - cliente de terminal para RedeCanais")
+        print("Uso: python3 redecanais_cli.py [--version] [--help]")
+        print(f"SO detectado: {SYSTEM} | config em: {CONFIG_DIR}")
+        sys.exit(0)
+
+    # Check dependencies
+    try:
+        import requests
+        from bs4 import BeautifulSoup
+        from rich.console import Console
+    except ImportError as e:
+        print(f"Dependência faltando: {e}")
+        print("Instale com: pip install -r requirements.txt  (ou rode install.py)")
+        sys.exit(1)
+
+    # Check for players (cross-platform via shutil.which)
+    found_players = [p for p in ["mpv", "vlc", "celluloid"] if shutil.which(p)]
+    if not found_players:
+        console.print("[yellow]Aviso: Nenhum player de vídeo encontrado (mpv, vlc, celluloid)[/yellow]")
+        console.print("[yellow]Vídeos serão abertos no navegador (opção 'navegador')[/yellow]\n")
+    else:
+        console.print(f"[dim]Players disponíveis: {', '.join(found_players)}[/dim]\n")
+
+    app = RedeCanaisApp()
+    app.run()
+
+
+if __name__ == "__main__":
+    main()
