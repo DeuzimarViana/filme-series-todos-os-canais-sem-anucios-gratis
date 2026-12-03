@@ -1,9 +1,3 @@
-#!/bin/bash
-# RedeCanais CLI - Instalador Linux
-# Cria venv na pasta do projeto e instala dependencias
-# Funciona como usuario normal OU como root
-# Uso: ./install.sh [install|--install|-i] [--force]
-
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,7 +19,60 @@ IS_ROOT=0
 if [ "$(id -u)" -eq 0 ]; then
     IS_ROOT=1
     log_warn "Executando como ROOT."
-    log_warn "Players de video (mpv) funcionam, mas VLC requer tratamento especial."
+    log_warn "VLC nao roda como root - o app usa mpv automaticamente."
+fi
+
+# Parse argumentos
+DNS_SETUP=false
+CHECK_DNS=false
+FORCE=false
+
+for arg in "$@"; do
+    case $arg in
+        --dns-1111) DNS_SETUP=true ;;
+        --check-dns) CHECK_DNS=true ;;
+        --force) FORCE=true ;;
+    esac
+done
+
+# Verifica Python 3
+if ! command -v python3 &> /dev/null; then
+    log_err "Python 3 nao encontrado!"
+    log_info "Instale com: apt install python3 python3-venv python3-pip"
+    exit 1
+fi
+
+# Check DNS early and exit if requested
+if [ "$CHECK_DNS" = true ]; then
+    log_info "Modo verificacao de DNS apenas"
+    for domain in redecanaisby.icu redeflixapi.click redeflixapi.cfd; do
+        if dig +short "$domain" 2>/dev/null | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+            log_ok "DNS OK: $domain"
+        else
+            log_warn "DNS FALHOU: $domain (pode causar falha nos canais/filmes)"
+        fi
+    done
+    exit 0
+fi
+
+# Configura DNS 1.1.1.1 se solicitado
+if [ "$DNS_SETUP" = true ]; then
+    log_info "Configurando DNS para 1.1.1.1 (Cloudflare)..."
+    if [ "$IS_ROOT" -eq 1 ]; then
+        if grep -q "nameserver 1.1.1.1" /etc/resolv.conf 2>/dev/null; then
+            log_ok "DNS 1.1.1.1 ja configurado"
+        else
+            cp /etc/resolv.conf /etc/resolv.conf.bak.$(date +%s) 2>/dev/null || true
+            echo "nameserver 1.1.1.1" > /etc/resolv.conf
+            echo "nameserver 1.0.0.1" >> /etc/resolv.conf
+            log_ok "DNS configurado para 1.1.1.1 / 1.0.0.1"
+        fi
+    else
+        log_warn "Como usuario normal, nao e possivel alterar /etc/resolv.conf."
+        log_info "Execute como root: sudo ./install.sh --dns-1111"
+        exit 0
+    fi
+    exit 0
 fi
 
 # Verifica Python 3
@@ -45,13 +92,12 @@ case "${1:-}" in
         fi
         ;;
     *)
-        # Qualquer outro argumento: repassa para o CLI
         exec "$SCRIPT_DIR/run_redecanais.sh" "$@"
         ;;
 esac
 
 # Remove venv se --force
-if [ "${2:-}" = "--force" ] && [ -d "$VENV_DIR" ]; then
+if [ "$FORCE" = true ] && [ -d "$VENV_DIR" ]; then
     log_warn "Removendo venv existente..."
     rm -rf "$VENV_DIR"
 fi
@@ -65,10 +111,11 @@ echo ""
 # Instala dependencias do sistema (players e libs)
 log_info "Verificando dependencias do sistema..."
 PKGS_NEEDED=""
-for cmd in mpv vlc curl wget git xdg-open; do
+for cmd in mpv vlc curl wget git xdg-open dig; do
     if ! command -v "$cmd" &> /dev/null; then
         case "$cmd" in
             xdg-open) PKGS_NEEDED="$PKGS_NEEDED xdg-utils" ;;
+            dig)      PKGS_NEEDED="$PKGS_NEEDED dnsutils" ;;
             *)        PKGS_NEEDED="$PKGS_NEEDED $cmd" ;;
         esac
     fi

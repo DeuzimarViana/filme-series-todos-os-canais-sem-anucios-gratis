@@ -14,18 +14,27 @@ Uso:
   python3 install.py          (Linux/macOS)
   py install.py               (Windows, se 'py' estiver disponível)
   python install.py           (Windows)
+
+Opcoes:
+  --dns-1111    Configura DNS para 1.1.1.1 (Cloudflare) / 1.0.0.1
+  --check-dns   Verifica DNS dos dominios do site (redecanaisby.icu, redeflixapi.click)
+  --force       Remove venv existente e reinstala
+  --help        Mostra esta ajuda
 """
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -40,6 +49,13 @@ SCRIPT_NAME = "redecanais_cli.py"
 REPO_DIR = Path(__file__).resolve().parent
 SCRIPT = REPO_DIR / SCRIPT_NAME
 REQUIREMENTS = REPO_DIR / "requirements.txt"
+
+# Dominios criticos do site
+CRITICAL_DOMAINS = [
+    "redecanaisby.icu",
+    "redeflixapi.click",
+    "redeflixapi.cfd",
+]
 
 # ---------------------------------------------------------------------------
 # Utilitários de output / execução
@@ -87,6 +103,64 @@ def is_linux_root() -> bool:
         return os.geteuid() == 0
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------------------
+# DNS utilities
+# ---------------------------------------------------------------------------
+def check_dns_domains() -> bool:
+    """Verifica DNS dos dominios criticos. Retorna True se todos OK."""
+    log("Verificando DNS dos dominios do site...", "info")
+    all_ok = True
+    for domain in CRITICAL_DOMAINS:
+        try:
+            result = sh(["dig", "+short", domain], capture=True)
+            ips = [line for line in result.stdout.strip().split('\n') if line]
+            has_ip = any(line for line in ips if re.match(r'^\d+\.\d+\.\d+\.\d+$', line))
+            if has_ip:
+                log(f"DNS OK: {domain}", "ok")
+            else:
+                log(f"DNS FALHOU: {domain} (pode causar falha nos canais/filmes)", "warn")
+                all_ok = False
+        except Exception as e:
+            log(f"DNS ERRO: {domain} ({e})", "warn")
+            all_ok = False
+    return all_ok
+
+
+def warn_dns_issues() -> None:
+    log("ALERTA: Um ou mais dominios nao resolvem via DNS.", "warn")
+    log("Isso causara falha ao abrir canais/filmes.", "warn")
+    log("Sugestao: Configure DNS 1.1.1.1 (Cloudflare) ou 8.8.8.8 (Google)", "info")
+    log("  Opcao automatica: python3 install.py --dns-1111", "info")
+    print()
+
+
+def setup_dns_1111() -> None:
+    log("Configurando DNS para 1.1.1.1 (Cloudflare)...", "info")
+    if SYSTEM == "Linux":
+        if is_linux_root():
+            resolv = Path("/etc/resolv.conf")
+            if resolv.read_text().strip().find("nameserver 1.1.1.1") >= 0:
+                log("DNS 1.1.1.1 ja configurado em /etc/resolv.conf", "ok")
+            else:
+                try:
+                    shutil.copy2("/etc/resolv.conf", f"/etc/resolv.conf.bak.{int(time.time())}")
+                except Exception:
+                    pass
+                resolv.write_text("nameserver 1.1.1.1\nnameserver 1.0.0.1\n")
+                log("DNS configurado para 1.1.1.1 / 1.0.0.1", "ok")
+        else:
+            log("Como usuario normal, nao e possivel alterar /etc/resolv.conf diretamente.", "warn")
+            log("Execute como root: sudo python3 install.py --dns-1111", "info")
+            log("Ou configure manualmente: echo 'nameserver 1.1.1.1' | sudo tee /etc/resolv.conf", "info")
+    elif IS_WINDOWS:
+        log("No Windows, use: netsh interface ip set dns \"Ethernet\" static 1.1.1.1", "info")
+        log("Ou configure manualmente nas configuracoes de rede.", "info")
+    elif IS_MACOS:
+        log("No macOS, use: networksetup -setdnsservers Wi-Fi 1.1.1.1 1.0.0.1", "info")
+    else:
+        log("Sistema nao suportado para configuracao automatica de DNS.", "warn")
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +500,25 @@ def install_macos() -> None:
 # main
 # ---------------------------------------------------------------------------
 def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="RedeCanais CLI - Instalador Universal",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Exemplos:
+  python3 install.py              # Instalacao padrao
+  python3 install.py --dns-1111   # Instala e configura DNS 1.1.1.1
+  python3 install.py --check-dns  # So verifica DNS dos dominios
+  python3 install.py --force      # Reinstala forçando remocao do venv
+        """
+    )
+    parser.add_argument("--dns-1111", action="store_true",
+                        help="Configura DNS para 1.1.1.1 (Cloudflare)")
+    parser.add_argument("--check-dns", action="store_true",
+                        help="Verifica DNS dos dominios do site")
+    parser.add_argument("--force", action="store_true",
+                        help="Remove venv existente e reinstala")
+    args = parser.parse_args()
+
     print("=" * 60)
     print("  RedeCanais CLI - Instalador Universal")
     print(f"  SO: {SYSTEM} {platform.release()} ({platform.machine()})")
@@ -434,6 +527,21 @@ def main() -> None:
     if not SCRIPT.exists():
         log(f"Arquivo {SCRIPT_NAME} não encontrado ao lado do instalador.", "err")
         sys.exit(1)
+
+    # Verifica DNS se solicitado ou por padrao (a menos que --dns-1111)
+    if args.check_dns or (not args.dns_1111):
+        if not check_dns_domains():
+            warn_dns_issues()
+            print()
+
+    # Configura DNS se solicitado
+    if args.dns_1111:
+        setup_dns_1111()
+        print()
+
+    # Se apenas check-dns ou dns-1111, nao instala
+    if args.check_dns or args.dns_1111:
+        return
 
     if IS_WINDOWS:
         install_windows()
