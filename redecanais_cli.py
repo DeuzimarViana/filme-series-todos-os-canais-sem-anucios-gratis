@@ -90,6 +90,99 @@ def _detect_players() -> List[str]:
     return players
 
 
+def setup_root_session_env() -> bool:
+    """Corrige o ambiente gráfico quando executando como root.
+
+    Quando o app roda como root, XDG_RUNTIME_DIR, PULSE_SERVER,
+    DBUS_SESSION_BUS_ADDRESS e XAUTHORITY apontam para a sessão do root,
+    que não possui display nem servidor de audio. Esta funcao localiza a
+    sessao grafica real do usuario logado e reaproveita os recursos dela.
+
+    Retorna True se algum ajuste foi aplicado.
+    """
+    if not IS_LINUX:
+        return False
+    try:
+        if os.geteuid() != 0:
+            return False
+    except AttributeError:
+        return False
+
+    changed = False
+
+    # 1. Descobre o usuario dono da sessao grafica
+    real_user = os.environ.get("SUDO_USER") or os.environ.get("PKEXEC_UID")
+    if not real_user:
+        try:
+            real_user = subprocess.run(
+                ["logname"], capture_output=True, text=True, timeout=3
+            ).stdout.strip()
+        except Exception:
+            real_user = ""
+    if not real_user:
+        # Procura o usuario com sessao X ativa
+        try:
+            out = subprocess.run(["who"], capture_output=True, text=True, timeout=3).stdout
+            for line in out.splitlines():
+                if ":0" in line or ":1" in line or "tty7" in line:
+                    real_user = line.split()[0]
+                    break
+        except Exception:
+            pass
+    if not real_user:
+        return False
+
+    try:
+        uid = int(subprocess.run(
+            ["id", "-u", real_user], capture_output=True, text=True, timeout=3
+        ).stdout.strip())
+    except Exception:
+        return False
+
+    runtime_dir = f"/run/user/{uid}"
+
+    # 2. XDG_RUNTIME_DIR
+    if os.environ.get("XDG_RUNTIME_DIR") != runtime_dir and os.path.isdir(runtime_dir):
+        os.environ["XDG_RUNTIME_DIR"] = runtime_dir
+        changed = True
+
+    # 3. PULSE_SERVER (PipeWire/PulseAudio)
+    pulse_sock = os.path.join(runtime_dir, "pulse", "native")
+    if os.path.exists(pulse_sock):
+        os.environ.setdefault("PULSE_SERVER", f"unix:{pulse_sock}")
+        os.environ["PULSE_SERVER"] = f"unix:{pulse_sock}"
+        changed = True
+
+    # 4. DBUS_SESSION_BUS_ADDRESS
+    dbus_sock = os.path.join(runtime_dir, "bus")
+    if os.path.exists(dbus_sock):
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus_sock}"
+        changed = True
+
+    # 5. XAUTHORITY
+    if not os.environ.get("XAUTHORITY"):
+        home = Path(f"/home/{real_user}")
+        for xa in (home / ".Xauthority", Path(runtime_dir) / "gdm" / "Xauthority"):
+            if xa.exists():
+                os.environ["XAUTHORITY"] = str(xa)
+                changed = True
+                break
+
+    # 6. DISPLAY
+    if not os.environ.get("DISPLAY"):
+        os.environ["DISPLAY"] = ":0"
+        changed = True
+
+    # 7. Libera acesso do root ao X server
+    if shutil.which("xhost"):
+        try:
+            subprocess.run(["xhost", "+SI:localuser:root"], capture_output=True, timeout=5)
+        except Exception:
+            pass
+
+    return changed
+
+
 # Player preferences
 PLAYERS = _detect_players() + ["mpv --vo=gpu-next", "vlc --fullscreen"]
 
@@ -684,6 +777,7 @@ class ConfigManager:
         'continue_watching': True,
         'audio_output': 'auto',  # auto, alsa, pulse, jack, null, etc.
         'audio_device': '',      # dispositivo específico (ex: alsa/USB, alsa/HDMI)
+        'video_output': 'auto',  # auto, x11, gpu, gpu-next, wayland
     }
     
     def __init__(self):
@@ -701,8 +795,26 @@ class ConfigManager:
                     self.config.update(json.load(f))
             except:
                 pass
+        self.migrate()
         self.ensure_download_dir()
-    
+
+    def migrate(self):
+        """Migracoes de schema da configuracao.
+
+        v2: O modo de audio auto-detectado era gravado como 'alsa' fixo, o que
+            impedia o PipeWire/PulseAudio de ser usado e mandava o som para o
+            dispositivo ALSA errado (ex: HDMI em vez do USB que e o sink padrao).
+            Agora o modo fica 'auto' e o PipeWire e preferido.
+        """
+        version = self.config.get('config_version', 0)
+        if version >= 2:
+            return
+
+        if self.config.get('audio_output') == 'alsa':
+            self.config['audio_output'] = 'auto'
+        self.config['config_version'] = 2
+        self.save()
+
     def save(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         with open(CONFIG_FILE, 'w') as f:
@@ -1012,6 +1124,7 @@ class InteractiveMenu:
             (f"🖼️  Mostrar thumbnails: {'Sim' if cfg.get('show_thumbnails') else 'Não'}", "thumbs"),
             (f"🌐  Idioma: {cfg.get('language')}", "language"),
             (f"🔊  Detectar dispositivo de áudio automaticamente", "audio_detect"),
+            (f"🖥️  Saída de vídeo: {cfg.get('video_output', 'auto')}", "video_output"),
             (f"🔙  Voltar", "back")
         ]
         
@@ -1130,7 +1243,13 @@ class RedeCanaisApp:
         audio = audio_match.group(1) if audio_match else 'dub'
         
         # Call the resolve API (same as JavaScript does)
-        resolve_url = f"{BASE_URL}/player3/server.php?action=resolve&vid={vid}&audio={audio}"
+        # O parametro "_" (cache-buster) e ESSENCIAL: sem ele o servidor/CDN
+        # devolve uma URL assinada antiga (X-Amz-Date antigo) que ja expirou,
+        # causando "HTTP 403 ExpiredRequest" no player.
+        resolve_url = (
+            f"{BASE_URL}/player3/server.php?action=resolve"
+            f"&vid={quote_plus(vid)}&audio={quote_plus(audio)}&_={int(time.time())}"
+        )
         
         try:
             # Use session with same-origin credentials
@@ -1263,7 +1382,8 @@ class RedeCanaisApp:
             ch_id = cfg.get('channel', channel.id)
 
             # 4. Resolve API -> m3u8 URL
-            api_url = f"{origin}/canal-source.php?channel={quote_plus(ch_id)}"
+            # Cache-buster "_" evita que o CDN devolva uma URL de ticket expirada
+            api_url = f"{origin}/canal-source.php?channel={quote_plus(ch_id)}&_={int(time.time())}"
             r3 = sess.get(api_url, timeout=30, headers={
                 'Accept': 'application/json',
                 'X-RF-Live-Ticket': ticket,
@@ -1384,6 +1504,13 @@ class RedeCanaisApp:
         """Build player command with proper headers and cookies for mpv/VLC"""
         cmd = player.split()
 
+        # VLC recusa executar como root (seguranca). Quando isso acontece,
+        # usamos o mpv, que funciona normalmente como root.
+        if os.geteuid() == 0 and 'vlc' in cmd[0]:
+            if shutil.which('mpv'):
+                console.print("[yellow]VLC não roda como root. Usando mpv no lugar.[/yellow]")
+                cmd = ['mpv']
+
         if 'mpv' in cmd[0]:
             # mpv: --no-ytdl (força leitor nativo, evita yt-dlp hook com 403)
             # --user-agent / --referrer são opções nativas do mpv
@@ -1416,26 +1543,27 @@ class RedeCanaisApp:
             cmd.append('--hwdec=no')
             cmd.append('--audio-channels=stereo')
 
-            # Configuração de output de áudio (auto-detecta se não configurado)
-            audio_output = self.config.get('audio_output', 'auto')
-            audio_device = self.config.get('audio_device', '')
+            # Saída de vídeo (--vo).
+            # 'gpu' depende de DRI3/EGL e falha em varios sistemas (ex: NVIDIA
+            # sem DRI3 no X server), encerrando o mpv com codigo 2. O 'x11'
+            # usa o X server diretamente e e bem mais compativel.
+            vo = (self.config.get('video_output') or 'auto').strip().lower()
+            if vo == 'auto':
+                vo = 'x11' if self.prefer_x11_video_output() else 'gpu'
+            cmd.append(f'--vo={vo}')
 
-            if audio_output == 'auto' or not audio_device:
-                if self.detect_pulse_sinks():
-                    # PipeWire (via pipewire-pulse) ou PulseAudio: caminho mais confiável
-                    cmd.append('--ao=pulse')
-                else:
-                    detected_device = self.ensure_audio_device_configured()
-                    if detected_device and detected_device != 'auto':
-                        cmd.append('--ao=alsa')
-                        cmd.append(f'--audio-device={detected_device}')
-                    # Se 'auto', deixa o mpv decidir (não adiciona --ao)
-            else:
-                # Usa configuração manual do usuário
-                if audio_output and audio_output != 'auto':
-                    cmd.append(f'--ao={audio_output}')
+            # Configuração de output de áudio (auto-detecta se não configurado)
+            audio_output, audio_device = self.resolve_audio_options()
+
+            if audio_output == 'pulse':
+                # PipeWire (via pipewire-pulse) ou PulseAudio: respeita o sink
+                # padrao do sistema (dispositivo que o usuario realmente escuta)
+                cmd.append('--ao=pulse')
+            elif audio_output == 'alsa':
+                cmd.append('--ao=alsa')
                 if audio_device:
                     cmd.append(f'--audio-device={audio_device}')
+            # Se None, deixa o mpv decidir (não adiciona --ao)
 
             cmd.append(url)
         elif 'vlc' in cmd[0]:
@@ -1456,6 +1584,48 @@ class RedeCanaisApp:
 
         return cmd
 
+    def prefer_x11_video_output(self) -> bool:
+        """True se deve usar --vo=x11 em vez de --vo=gpu.
+
+        O VO 'gpu' depende de DRI3/EGL. Em sistemas com NVIDIA (ou X server sem
+        DRI3) ele falha com "DRI3 error: Could not get DRI3 device" e o mpv
+        encerra. O VO 'x11' fala direto com o X server e funciona nesses casos.
+
+        Retorna True quando:
+          - o DRI3 nao esta disponivel, ou
+          - a GPU e NVIDIA (driver proprietario costuma nao expor DRI3), ou
+          - o usuario esta em sessao X11 (nao Wayland).
+        """
+        if not IS_LINUX:
+            return False
+
+        # Em Wayland o VO 'gpu' e o caminho correto (wl vo).
+        if os.environ.get('WAYLAND_DISPLAY'):
+            return False
+
+        # NVIDIA: driver proprietario normalmente sem DRI3 no X server.
+        if shutil.which('nvidia-smi'):
+            try:
+                r = subprocess.run(['nvidia-smi', '-L'], capture_output=True,
+                                   text=True, timeout=5)
+                if r.returncode == 0 and 'GPU' in r.stdout:
+                    return True
+            except Exception:
+                pass
+
+        # Verifica se existe device DRI com suporte a DRI3
+        dri_dir = Path('/dev/dri')
+        if dri_dir.is_dir():
+            try:
+                for dev in dri_dir.iterdir():
+                    if dev.name.startswith('renderD'):
+                        return True
+            except Exception:
+                pass
+
+        # Sem /dev/dri (ou sem permission): o VO gpu nao tera aceleracao.
+        return not any(Path('/dev/dri').glob('renderD*')) if Path('/dev/dri').is_dir() else True
+
     def detect_pulse_sinks(self) -> bool:
         """True se PipeWire/PulseAudio estiver rodando com pelo menos uma saída."""
         if not IS_LINUX or not shutil.which('pactl'):
@@ -1466,6 +1636,56 @@ class RedeCanaisApp:
             return r.returncode == 0 and bool(r.stdout.strip())
         except Exception:
             return False
+
+    def detect_default_sink(self) -> str:
+        """Retorna o nome do sink padrão do PulseAudio/PipeWire (ex: 'alsa_output.usb-...')."""
+        if not IS_LINUX or not shutil.which('pactl'):
+            return ''
+        try:
+            r = subprocess.run(['pactl', 'get-default-sink'],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                return r.stdout.strip()
+        except Exception:
+            pass
+        return ''
+
+    def resolve_audio_options(self) -> Tuple[Optional[str], Optional[str]]:
+        """Resolve (audio_output, audio_device) a passar ao mpv.
+
+        Modos:
+          'auto'  -> prefere PipeWire/PulseAudio (segue o sink padrao do sistema);
+                     so usa ALSA quando nao existe servidor de audio.
+          'pulse' -> forca PipeWire/PulseAudio.
+          'alsa'  -> forca ALSA com o dispositivo configurado.
+
+        Retorna (None, None) para deixar o mpv decidir.
+        """
+        mode = (self.config.get('audio_output') or 'auto').strip().lower()
+        device = (self.config.get('audio_device') or '').strip()
+
+        if mode == 'pulse':
+            return 'pulse', None
+
+        if mode == 'alsa':
+            if device:
+                return 'alsa', device
+            # ALSA pedido sem dispositivo: tenta detectar
+            detected = self.ensure_audio_device_configured()
+            if detected and detected != 'auto':
+                return 'alsa', detected
+            return None, None
+
+        # auto: PipeWire/PulseAudio e o caminho mais confiavel porque respeita
+        # o sink padrao do sistema (o dispositivo ALSA "cruzado" costuma nao
+        # ser o que o usuario realmente escuta).
+        if self.detect_pulse_sinks():
+            return 'pulse', None
+
+        detected = self.ensure_audio_device_configured()
+        if detected and detected != 'auto':
+            return 'alsa', detected
+        return None, None
 
     def detect_audio_devices(self) -> List[Tuple[str, str]]:
         """Detecta dispositivos ALSA via 'aplay -l'.
@@ -1562,9 +1782,11 @@ class RedeCanaisApp:
         # 2. Auto-detecta
         detected = self.auto_detect_working_audio_device()
         if detected:
-            # Salva na configuração para uso futuro
+            # Salva apenas o dispositivo. O modo 'audio_output' NAO e alterado
+            # para 'alsa' aqui: isso sobrescrevia o PipeWire/PulseAudio e
+            # mandava o audio para o dispositivo ALSA "cruzado" (ex: HDMI),
+            # que nao e o que o usuario escuta (sink padrao).
             self.config.set('audio_device', detected)
-            self.config.set('audio_output', 'alsa')
             return detected
 
         # 3. Fallback
@@ -1742,7 +1964,33 @@ class RedeCanaisApp:
             self.config.set('language', langs[int(choice)-1])
         elif option == "audio_detect":
             self.handle_audio_detection()
+        elif option == "video_output":
+            self.handle_video_output_selection()
     
+    def handle_video_output_selection(self):
+        """Permite escolher a saida de video do mpv (--vo)."""
+        console.print(Panel.fit("[bold cyan]SAÍDA DE VÍDEO[/bold cyan]", border_style="cyan"))
+        console.print("[dim]Saída de vídeo do mpv. 'auto' escolhe a melhor opção para o sistema.[/dim]\n")
+
+        opcoes = [
+            ("auto (recomendado)", "auto"),
+            ("x11 (X server, mais compatível)", "x11"),
+            ("gpu (aceleração via DRI3/EGL)", "gpu"),
+            ("gpu-next (moderno, requer DRI3)", "gpu-next"),
+        ]
+
+        for i, (label, _) in enumerate(opcoes, 1):
+            console.print(f"  [bold]{i}.[/bold] {label}")
+
+        if self.prefer_x11_video_output():
+            console.print("\n[green]✓ Este sistema funciona melhor com 'x11' (DRI3 indisponível).[/green]")
+
+        choice = Prompt.ask("Saída de vídeo",
+                             choices=[str(i) for i in range(1, len(opcoes) + 1)],
+                             default="1")
+        self.config.set('video_output', opcoes[int(choice) - 1][1])
+        console.print("[green]✓ Salvo.[/green]")
+
     def handle_audio_detection(self):
         """Handle automatic audio device detection and configuration"""
         console.print(Panel.fit("[bold cyan]DETECÇÃO AUTOMÁTICA DE ÁUDIO[/bold cyan]", border_style="cyan"))
@@ -1754,7 +2002,12 @@ class RedeCanaisApp:
         
         console.print("[cyan]Iniciando detecção...[/cyan]")
         if self.detect_pulse_sinks():
+            default_sink = self.detect_default_sink()
             console.print("\n[green]✓ PipeWire/PulseAudio detectado: o mpv usará --ao=pulse automaticamente.[/green]")
+            if default_sink:
+                console.print(f"[dim]Sink padrão do sistema: {default_sink}[/dim]")
+            console.print("[dim]O PipeWire/PulseAudio roteia o áudio para o dispositivo que você já usa.[/dim]")
+            self.config.set('audio_output', 'auto')
             return
         device = self.auto_detect_working_audio_device()
         
@@ -2057,6 +2310,10 @@ def main():
         print(f"Dependência faltando: {e}")
         print("Instale com: pip install -r requirements.txt  (ou rode install.py)")
         sys.exit(1)
+
+    # Se estiver como root, recupera a sessão gráfica/áudio do usuário real
+    if setup_root_session_env():
+        console.print("[dim]Ambiente gráfico recuperado para execução como root[/dim]\n")
 
     # Check for players (cross-platform via shutil.which)
     found_players = [p for p in ["mpv", "vlc", "celluloid"] if shutil.which(p)]

@@ -56,8 +56,11 @@ Advanced interactive terminal client for **RedeCanais** - Watch movies, series, 
 git clone https://github.com/DeuzimarViana/filme-series-todos-os-canais-sem-anucios-gratis.git
 cd filme-series-todos-os-canais-sem-anucios-gratis
 chmod +x install.sh
-./install.sh
+./install.sh install
 ```
+
+O `install.sh` cria um **ambiente virtual (`venv/`) dentro da pasta do projeto** e
+instala todas as dependências. Depois, execute com `./run_redecanais.sh`.
 
 ### Manual Install
 
@@ -89,23 +92,32 @@ python install.py         # Windows 10/11
 O instalador faz:
 - Detecta a distro Linux (Ubuntu/Debian/Mint/Pop/Zorin/Kali/Parrot, Fedora/RHEL/CentOS/Rocky/Alma, Arch/Manjaro/EndeavourOS/Garuda, openSUSE/SLES, Alpine, etc.) e usa `apt`, `dnf`, `pacman`, `zypper`, `apk` ou `xbps-install` conforme disponível.
 - No Windows 10/11, instala Python via **winget** (se não estiver presente) e tenta instalar `mpv`/`vlc` também via winget.
-- Cria um ambiente virtual (`venv`) isolado no diretório do usuário (não requer root/administrador).
+- Cria um ambiente virtual (`venv`) isolado **na pasta do projeto** (não requer root/administrador).
 - Instala as dependências Python (`requirements.txt`).
-- Cria um launcher (`redecanais`) e adiciona ao PATH do usuário.
+- Cria um launcher (`redecanais-cli`) e adiciona ao PATH do usuário.
 
 Após a instalação:
 
 ```bash
-redecanais        # depois de reiniciar o terminal / adicionar ~/.local/bin ao PATH
+./run_redecanais.sh      # a partir da pasta do projeto
+redecanais-cli          # launcher global
 # ou diretamente:
 python3 redecanais_cli.py
 ```
 
-No Windows:
+### Executando como root
 
-```cmd
-redecanais.bat    # ou redecanais.ps1
-```
+O app **funciona como root**. Nesse caso:
+
+- **VLC não roda como root** (proteção de segurança do próprio VLC). O app usa
+  **mpv** automaticamente quando detecta root.
+- O ambiente gráfico do root é "vazio" (`XDG_RUNTIME_DIR`, `PULSE_SERVER`,
+  `DBUS_SESSION_BUS_ADDRESS` apontam para `/run/user/0`, que não tem sessão).
+  O app e o `run_redecanais.sh` detectam o usuário real do desktop e recuperam
+  `XDG_RUNTIME_DIR`, `PULSE_SERVER`, `DBUS_SESSION_BUS_ADDRESS`, `DISPLAY` e
+  `XAUTHORITY` automaticamente.
+- O áudio usa **PipeWire/PulseAudio** (`--ao=pulse`), que roteia para o sink
+  padrão do sistema (o dispositivo que você realmente usa).
 
 ### Requirements
 
@@ -180,7 +192,15 @@ Supported players: `mpv`, `vlc`, `celluloid`, or custom command like `mpv --vo=g
 
 ### Áudio (Linux)
 
-O app usa PipeWire/PulseAudio (`--ao=pulse`) automaticamente quando estiver ativo. Se não houver, ele detecta e testa os dispositivos ALSA (`aplay -l`). Em Settings há a opção "Detectar dispositivo de áudio automaticamente". Requer `alsa-utils` (e `pactl`, do `pipewire-pulse`/`pulseaudio`).
+O app usa PipeWire/PulseAudio (`--ao=pulse`) automaticamente quando estiver ativo — isso garante que o som saia pelo **sink padrão do sistema** (o dispositivo que você realmente usa). Se não houver servidor Pulse/PipeWire, ele detecta e testa os dispositivos ALSA (`aplay -l`). Em Settings há a opção "Detectar dispositivo de áudio automaticamente". Requer `alsa-utils` (e `pactl`, do `pipewire-pulse`/`pulseaudio`).
+
+### Vídeo (Linux)
+
+O app escolhe automaticamente a saída de vídeo do mpv:
+- **`--vo=x11`** quando o DRI3 não está disponível (comum em GPUs NVIDIA) ou em sessão X11
+- **`--vo=gpu`** quando há DRI3/EGL funcional (Wayland, GPUs com suporte)
+
+Para forçar: Settings → "Saída de vídeo".
 
 ## Keyboard Shortcuts
 
@@ -245,6 +265,36 @@ sudo apt install mpv  # Ubuntu/Debian
 sudo dnf install mpv  # Fedora
 sudo pacman -S mpv    # Arch / CachyOS
 ```
+
+### "HTTP 403 Forbidden" / "ExpiredRequest"
+A URL assinada do stream expira em ~5 horas. Se o servidor devolver uma URL já
+expirada, o app resolve a URL novamente — **não use a URL antiga**.
+Se persistir, limpe o cache: Main Menu → 🧹 Limpar Cache.
+
+### "VLC is not supposed to be run as root"
+O VLC recusa rodar como root. O app detecta isso e usa **mpv** automaticamente.
+Para forçar mpv: Configurações → Player → mpv.
+
+### "XDG_RUNTIME_DIR is invalid or not set"
+O app já recupera essa variável quando executa como root. Se ainda aparecer,
+use sempre o launcher: `./run_redecanais.sh` (em vez de chamar o `python3` direto).
+
+### Sem áudio
+```bash
+# Confirme qual é o sink padrão do sistema
+pactl get-default-sink
+```
+O app usa **PipeWire/PulseAudio** (`--ao=pulse`), que segue o sink padrão.
+Se o som não sai, confira:
+```bash
+pactl list short sinks
+```
+E em Configurações → "Detectar dispositivo de áudio automaticamente".
+
+### Vídeo não abre / erro DRI3
+Em GPUs NVIDIA o mpv pode falhar com `DRI3 error: Could not get DRI3 device`.
+O app detecta isso e usa `--vo=x11`. Para forçar manualmente:
+Configurações → Saída de vídeo → `x11`.
 
 ### "Login failed"
 - Check your credentials

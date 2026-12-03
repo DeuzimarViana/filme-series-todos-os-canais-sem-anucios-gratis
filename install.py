@@ -197,21 +197,28 @@ def find_players() -> List[str]:
 
 def install_players_linux(pm: str, sudo: str) -> None:
     pkgs = {
-        "apt": "python3 python3-venv python3-pip mpv vlc celluloid curl wget git xdg-utils libgl1-mesa-glx libegl1-mesa",
-        "dnf": "python3 python3-venv python3-pip mpv vlc celluloid curl wget git mesa-libGL mesa-libEGL xdg-utils",
-        "yum": "python3 python3-venv python3-pip mpv vlc celluloid curl wget git mesa-libGL mesa-libEGL xdg-utils",
-        "pacman": "python python-pip mpv vlc celluloid curl wget git mesa libglvnd xdg-utils",
-        "zypper": "python3 python3-venv python3-pip mpv vlc celluloid curl wget git Mesa-libGL1 Mesa-libEGL1 xdg-utils",
-        "apk": "python3 py3-pip mpv vlc curl wget git mesa-gl mesa-egl xdg-utils",
-        "xbps-install": "python3 python3-pip mpv vlc celluloid curl wget git mesa-dri libGL libEGL xdg-utils",
+        "apt": "python3 python3-venv python3-pip mpv vlc celluloid curl wget git xdg-utils libgl1 libegl1 alsa-utils",
+        "dnf": "python3 python3-venv python3-pip mpv vlc celluloid curl wget git mesa-libGL mesa-libEGL xdg-utils alsa-utils",
+        "yum": "python3 python3-venv python3-pip mpv vlc celluloid curl wget git mesa-libGL mesa-libEGL xdg-utils alsa-utils",
+        "pacman": "python python-pip mpv vlc celluloid curl wget git mesa libglvnd xdg-utils alsa-utils",
+        "zypper": "python3 python3-venv python3-pip mpv vlc celluloid curl wget git Mesa-libGL1 Mesa-libEGL1 xdg-utils alsa-utils",
+        "apk": "python3 py3-pip mpv vlc curl wget git mesa-gl mesa-egl xdg-utils alsa-utils",
+        "xbps-install": "python3 python3-pip mpv vlc celluloid curl wget git mesa-dri libGL libEGL xdg-utils alsa-utils",
     }.get(pm, "")
     if not pkgs:
         log(f"Gerenciador '{pm}' não mapeado para instalação de pacotes.", "warn")
         return
-    cmd = ([sudo, pm, "install", "-y"] + pkgs.split()) if pm == "apt" else \
-          ([sudo, pm, "install", "-y"] + pkgs.split()) if pm in ("dnf", "yum", "pacman", "zypper", "apk", "xbps-install") else \
-          ([sudo, pm, "install", "-y"] + pkgs.split())
-    sh(cmd, check=False)
+
+    # Só instala o que realmente falta (evita falha por pacote indisponível)
+    missing = [p for p in pkgs.split() if not which(p)]
+    if not missing:
+        log("Todas as dependências de sistema já estão instaladas.", "ok")
+        return
+
+    base_cmd = [pm, "install", "-y"] + missing
+    if sudo and sudo.strip():
+        base_cmd = [sudo] + base_cmd
+    sh(base_cmd, check=False)
 
 
 def install_players_windows() -> List[str]:
@@ -325,8 +332,13 @@ def install_linux() -> None:
         sys.exit(1)
     log(f"Gerenciador de pacotes: {pm}", "info")
 
-    sudo = "" if is_linux_root() else "sudo"
-    if not is_linux_root() and not which("sudo"):
+    is_root = is_linux_root()
+    if is_root:
+        log("Executando como root: players gráficos exigem sessão do usuário real.", "warn")
+        log("O app recupera XDG_RUNTIME_DIR, PULSE_SERVER e DISPLAY automaticamente.", "info")
+
+    sudo = "" if is_root else "sudo"
+    if not is_root and not which("sudo"):
         log("Você não é root e não tem sudo. Instalação de pacotes do sistema falhará.", "warn")
 
     install_players_linux(pm, sudo)
@@ -336,27 +348,20 @@ def install_linux() -> None:
         log("Python 3 não encontrado. Instale python3 e python3-venv manualmente.", "err")
         sys.exit(1)
 
-    # Diretórios de instalação (usuário, sem precisar de root)
-    install_dir = Path.home() / ".local" / "share" / APP_NAME
-    venv_dir = install_dir / "venv"
+    # O venv fica NO DIRECTÓRIO DO PROJETO, para que install.sh,
+    # run_redecanais.sh e install.py usem sempre o mesmo ambiente.
+    venv_dir = REPO_DIR / "venv"
     bin_dir = Path.home() / ".local" / "bin"
-
-    # Copia o script e requirements para o diretório de instalação
-    install_dir.mkdir(parents=True, exist_ok=True)
-    if SCRIPT.exists():
-        shutil.copy2(SCRIPT, install_dir / SCRIPT_NAME)
-    if REQUIREMENTS.exists():
-        shutil.copy2(REQUIREMENTS, install_dir / "requirements.txt")
 
     python_bin = create_venv(venv_dir, py)
     install_python_deps(python_bin)
-    create_linux_launcher(install_dir, python_bin, bin_dir)
+    create_linux_launcher(REPO_DIR, python_bin, bin_dir)
 
     # Verificação rápida
     sh([str(python_bin), "-c", "import requests, bs4, rich, pyperclip, lxml; print('imports OK')"], check=False)
 
     log("Instalação Linux concluída!", "ok")
-    log(f"Execute: {bin_dir / APP_NAME}", "info")
+    log(f"Execute: {REPO_DIR / 'run_redecanais.sh'}", "info")
     log(f"Ou: source ~/.bashrc  (se adicionou {bin_dir} ao PATH)  =>  redecanais", "info")
 
 
@@ -373,21 +378,13 @@ def install_windows() -> None:
 
     install_players_windows()
 
-    # Diretório de instalação no perfil do usuário (não precisa de admin)
-    local_app_data = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-    install_dir = Path(local_app_data) / APP_NAME
-    venv_dir = install_dir / "venv"
+    # venv no diretório do projeto (mesmo ambiente usado por install.sh/run_redecanais.sh)
+    venv_dir = REPO_DIR / "venv"
     bin_dir = Path.home() / ".local" / "bin"
-
-    install_dir.mkdir(parents=True, exist_ok=True)
-    if SCRIPT.exists():
-        shutil.copy2(SCRIPT, install_dir / SCRIPT_NAME)
-    if REQUIREMENTS.exists():
-        shutil.copy2(REQUIREMENTS, install_dir / "requirements.txt")
 
     python_bin = create_venv(venv_dir, py)
     install_python_deps(python_bin)
-    create_windows_launcher(install_dir, python_bin, bin_dir)
+    create_windows_launcher(REPO_DIR, python_bin, bin_dir)
 
     log("Instalação Windows concluída!", "ok")
     log(f"Execute: {bin_dir / f'{APP_NAME}.bat'}  (ou .ps1)", "info")
