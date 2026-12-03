@@ -128,6 +128,52 @@ O app **funciona como root**. Nesse caso:
   - `celluloid`
 - Caso nenhum player esteja instalado, os vídeos são abertos no navegador padrão (opção "navegador" nas configurações).
 
+### Mobile (Android + iOS)
+
+#### Termux (Android)
+
+```bash
+# No Termux (F-Droid ou Play Store)
+pkg install git python mpv curl wget
+git clone https://github.com/DeuzimarViana/filme-series-todos-os-canais-sem-anucios-gratis.git
+cd filme-series-todos-os-canais-sem-anucios-gratis
+chmod +x install-termux.sh
+bash install-termux.sh install
+```
+
+Depois execute:
+```bash
+./run-termux.sh
+```
+
+**Notas para Termux:**
+- `pkg install mpv termux-api` para player nativo
+- `termux-setup-storage` para acesso a arquivos
+- O app detecta Termux automaticamente e usa `mpv` se disponível, senão abre no navegador
+
+#### iSH (iOS / iPadOS)
+
+```bash
+# No iSH (App Store)
+apk add git python3 mpv curl wget
+git clone https://github.com/DeuzimarViana/filme-series-todos-os-canais-sem-anucios-gratis.git
+cd filme-series-todos-os-canais-sem-anucios-gratis
+chmod +x install-ish.sh
+ash install-ish.sh install
+```
+
+Depois execute:
+```bash
+./run-ish.sh
+```
+
+**Notas para iSH (iOS):**
+- O iSH roda Alpine Linux no iOS, **sem GPU/decodificação de hardware**
+- Players nativos (`mpv`, `vlc`) **não funcionam** no iSH
+- O app detecta iSH automaticamente e **usa o navegador (Safari) por padrão**
+- Use a opção "Abrir no navegador" no menu (opção 3)
+- Para DNS: `echo 'nameserver 1.1.1.1' > /etc/resolv.conf` (precisa root)
+
 ## Usage
 
 ```bash

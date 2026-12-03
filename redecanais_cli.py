@@ -52,27 +52,41 @@ from rich.theme import Theme
 BASE_URL = "https://redecanaisby.icu"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
-# Platform detection (Linux, macOS, Windows 10/11)
+# Platform detection (Linux, macOS, Windows 10/11, Termux, iSH)
 SYSTEM = platform.system()
 IS_WINDOWS = SYSTEM == "Windows"
 IS_MACOS = SYSTEM == "Darwin"
 IS_LINUX = SYSTEM == "Linux"
+IS_TERMUX = "TERMUX_VERSION" in os.environ or "com.termux" in os.environ.get("PREFIX", "")
+IS_ISH = "ISH_ENV" in os.environ or os.path.exists("/etc/alpine-release") and "ISH" in os.environ.get("SHELL", "")
+IS_MOBILE = IS_TERMUX or IS_ISH
 
 
 def _default_config_dir() -> Path:
-    """Config dir per OS: %APPDATA% on Windows, ~/.config elsewhere"""
+    """Config dir per OS: %APPDATA% on Windows, ~/.config elsewhere, special for mobile"""
     if IS_WINDOWS:
         appdata = os.environ.get("APPDATA")
         if appdata:
             return Path(appdata) / "redecanais_cli"
         return Path.home() / "AppData" / "Roaming" / "redecanais_cli"
+    if IS_TERMUX:
+        # Termux: use $PREFIX/../home or $HOME
+        termux_home = os.environ.get("HOME", "/data/data/com.termux/files/home")
+        return Path(termux_home) / ".config" / "redecanais_cli"
+    if IS_ISH:
+        # iSH: use $HOME/.config
+        return Path.home() / ".config" / "redecanais_cli"
     return Path.home() / ".config" / "redecanais_cli"
 
 
 def _default_download_dir() -> Path:
-    """Download dir per OS: ~/Movies on macOS, ~/Videos elsewhere (Win10/11 included)"""
+    """Download dir per OS"""
     if IS_MACOS:
         return Path.home() / "Movies" / "RedeCanais"
+    if IS_TERMUX:
+        return Path.home() / "storage" / "downloads" / "RedeCanais"
+    if IS_ISH:
+        return Path.home() / "Downloads" / "RedeCanais"
     return Path.home() / "Videos" / "RedeCanais"
 
 
@@ -85,6 +99,10 @@ DOWNLOAD_DIR = _default_download_dir()
 
 def _detect_players() -> List[str]:
     """Detect installed players + browser fallback (works on any OS)"""
+    # Em ambientes mobile (Termux, iSH), forca navegador pois players nativos nao funcionam bem
+    if IS_MOBILE:
+        return ["navegador"]
+    
     players = [p for p in ["mpv", "vlc", "celluloid"] if shutil.which(p)]
     players.append("navegador")  # open with the OS default browser/player
     return players
@@ -1746,14 +1764,12 @@ class RedeCanaisApp:
         is_live: bool = False,
     ) -> List[str]:
         """Build player command with proper headers and cookies for mpv/VLC"""
+        # Em mobile (Termux, iSH), forca navegador pois players nativos nao funcionam
+        if IS_MOBILE and player != 'navegador':
+            console.print("[dim]Ambiente mobile detectado - usando navegador[/dim]")
+            player = 'navegador'
+        
         cmd = player.split()
-
-        # VLC recusa executar como root (seguranca). Quando isso acontece,
-        # usamos o mpv, que funciona normalmente como root.
-        if os.geteuid() == 0 and 'vlc' in cmd[0]:
-            if shutil.which('mpv'):
-                console.print("[yellow]VLC não roda como root. Usando mpv no lugar.[/yellow]")
-                cmd = ['mpv']
 
         if 'mpv' in cmd[0]:
             # mpv: --no-ytdl (força leitor nativo, evita yt-dlp hook com 403)
@@ -2111,9 +2127,14 @@ class RedeCanaisApp:
         return None
     
     def open_in_browser(self, url: str):
-        """Open URL in default browser"""
-        import webbrowser
-        webbrowser.open(url)
+        """Open URL in default browser (handles mobile environments)"""
+        if IS_TERMUX and shutil.which("termux-open"):
+            subprocess.run(["termux-open", url], check=False)
+        elif IS_ISH and shutil.which("open"):
+            subprocess.run(["open", url], check=False)
+        else:
+            import webbrowser
+            webbrowser.open(url)
     
     def add_to_history(self, video: VideoItem):
         """Add video to watch history"""
