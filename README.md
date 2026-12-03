@@ -178,6 +178,10 @@ echo '{"player": "vlc"}' > ~/.config/redecanais_cli/config.json
 
 Supported players: `mpv`, `vlc`, `celluloid`, or custom command like `mpv --vo=gpu-next`
 
+### Áudio (Linux)
+
+O app usa PipeWire/PulseAudio (`--ao=pulse`) automaticamente quando estiver ativo. Se não houver, ele detecta e testa os dispositivos ALSA (`aplay -l`). Em Settings há a opção "Detectar dispositivo de áudio automaticamente". Requer `alsa-utils` (e `pactl`, do `pipewire-pulse`/`pulseaudio`).
+
 ## Keyboard Shortcuts
 
 | Key | Action |
@@ -194,18 +198,17 @@ Supported players: `mpv`, `vlc`, `celluloid`, or custom command like `mpv --vo=g
 
 ```
 filme-series-todos-os-canais-sem-anucios-gratis/
-├── redecanais_cli.py      # Aplicação principal
-├── requirements.txt       # Dependências Python
-├── install.py             # Instalador universal (Linux / macOS / Windows)
-├── install.sh             # Instalador rápido para Linux
-├── run_redecanais.sh      # Launcher Linux/macOS
-├── run_redecanais.bat     # Launcher Windows
-├── demo.py                # Demonstração
-├── debug_*.py, test_*.py  # Scripts de teste e depuração
-├── BANNER.txt             # Banner ASCII
-├── MANUAL.md              # Manual do usuário
-├── README.md              # Este arquivo
-└── LICENSE                # MIT License
+├── redecanais_cli.py        # Main application
+├── requirements.txt         # Python dependencies
+├── install.py               # Universal installer (Linux/macOS/Windows)
+├── install.sh               # Linux launcher/installer
+├── run_redecanais.sh        # Launcher (Linux/macOS)
+├── run_redecanais.bat       # Launcher (Windows)
+├── demo.py                  # Demo script
+├── MANUAL.md                # User manual (pt-BR)
+├── BANNER.txt               # ASCII banner
+├── test_*.py / debug_*.py   # Test and debug scripts
+└── README.md                # This file
 ```
 
 ## How It Works
@@ -240,7 +243,7 @@ filme-series-todos-os-canais-sem-anucios-gratis/
 # Install mpv (recommended)
 sudo apt install mpv  # Ubuntu/Debian
 sudo dnf install mpv  # Fedora
-sudo pacman -S mpv    # Arch
+sudo pacman -S mpv    # Arch / CachyOS
 ```
 
 ### "Login failed"
@@ -252,6 +255,11 @@ sudo pacman -S mpv    # Arch
 - Some content may require login
 - Try opening in browser first: Option 3 (🌐 Abrir no navegador)
 - Check if content is geo-blocked
+- If the domain does not resolve (`Name or service not known`), your ISP's DNS may be blocking it: try another DNS such as `1.1.1.1`
+
+### Sem áudio
+- Instale `alsa-utils` e confira `aplay -l` e `pactl list short sinks`
+- Em Settings use "Detectar dispositivo de áudio automaticamente"
 
 ### Slow loading
 - Clear cache: Main Menu → 🧹 Limpar Cache
