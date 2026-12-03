@@ -242,7 +242,7 @@ filme-series-todos-os-canais-sem-anucios-gratis/
 ## Supported Content
 
 - ✅ Movies (Filmes)
-- ✅ Series (Séries)
+- ✅ Series (Séries) — com lista de **temporadas e episódios**
 - ✅ Anime (Animes)
 - ✅ Novelas
 - ✅ Doramas
@@ -255,6 +255,16 @@ filme-series-todos-os-canais-sem-anucios-gratis/
   - Cartoon Network, Nickelodeon
   - News: CNN, BandNews, GloboNews
   - And many more...
+
+### Séries: temporadas e episódios
+
+Ao selecionar uma série, o app carrega a lista completa de **temporadas** e
+**episódios** direto da página do site. Escolha a temporada e o episódio desejado
+e o player abre o episódio correspondente.
+
+- Navegação: `N`/`P` para paginar episódios, `V` para voltar
+- O áudio (dublado/legendado) de cada episódio é respeitado
+- Episódios grandes (>20) são paginados automaticamente
 
 ## Troubleshooting
 
@@ -300,6 +310,12 @@ Configurações → Saída de vídeo → `x11`.
 - Check your credentials
 - Ensure you're not using 2FA (not supported yet)
 - Try logging in via browser first
+
+### Série não abre / não lista episódios
+As páginas de série são carregadas sob demanda. Se a lista não aparecer:
+- Atualize a página (`Limpar Cache` no menu principal e tente de novo)
+- Verifique se a série tem episódios no site (algumas não têm)
+- A reprodução de séries abre a página no navegador como último recurso
 
 ### "No stream found"
 - Some content may require login

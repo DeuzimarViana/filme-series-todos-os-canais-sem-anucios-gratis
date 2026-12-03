@@ -721,6 +721,102 @@ class RedeCanaisParser:
         return channels
     
     @staticmethod
+    def parse_series_episodes(html: str, base_url: str = BASE_URL) -> List[Dict]:
+        """Extrai temporadas e episodios da pagina 'lista-de-episodios'.
+
+        Estrutura da pagina:
+            <div class="pm-category-description"><p>
+              ... <span style="font-size:x-large..."><strong>1ª Temporada</strong></span>
+              <strong>Episódio 01 - </strong>Titulo do episodio -
+                 <a href="...episodio-01....html?audio=dub">Assistir</a><br>
+              ...
+            </p></div>
+
+        Retorna lista de temporadas:
+            [{'season': '1ª Temporada', 'number': 1,
+              'episodes': [{'number': 1, 'title': '...', 'url': '...'}, ...]}, ...]
+        """
+        if not html:
+            return []
+
+        soup = BeautifulSoup(html, 'html.parser')
+        desc = soup.find('div', class_='pm-category-description')
+        if not desc:
+            return []
+
+        seasons: List[Dict] = []
+        current: Optional[Dict] = None
+        ep_number = 0
+        title_buffer = ""
+
+        def ensure_season() -> Dict:
+            nonlocal current
+            if current is None:
+                current = {'season': '1ª Temporada', 'number': 1, 'episodes': []}
+                seasons.append(current)
+            return current
+
+        # Percorre os nós do container em ordem textual.
+        for node in desc.descendants:
+            # Cabecalho de temporada
+            if getattr(node, 'name', None) == 'span':
+                style = (node.get('style') or '').replace(' ', '')
+                if 'font-size:x-large' in style:
+                    label = node.get_text(strip=True)
+                    if re.search(r'temporada|season', label, re.I):
+                        current = {
+                            'season': label,
+                            'number': RedeCanaisParser._extract_season_number(label),
+                            'episodes': [],
+                        }
+                        seasons.append(current)
+                        title_buffer = ""
+                        continue
+
+            # Marcador do episodio: <strong>Episódio 01 - </strong>
+            if getattr(node, 'name', None) == 'strong':
+                strong_text = node.get_text(strip=True)
+                if re.match(r'^Epis[oó]dio\s*\d+', strong_text, re.I):
+                    num_match = re.search(r'Epis[oó]dio\s*(\d+)', strong_text, re.I)
+                    ep_number = int(num_match.group(1)) if num_match else ep_number + 1
+                    title_buffer = ""
+                continue
+
+            # Link do episodio
+            if getattr(node, 'name', None) == 'a':
+                href = node.get('href') or ''
+                if not re.search(r'episodio|epis[oó]dio', href, re.I):
+                    continue
+                season = ensure_season()
+                num_match = re.search(r'episodio[-_]?(\d+)', href, re.I)
+                number = int(num_match.group(1)) if num_match else ep_number
+                title = re.sub(r'\s+', ' ', title_buffer).strip(' -·,')
+                season['episodes'].append({
+                    'number': number,
+                    'title': title or f'Episódio {number}',
+                    'url': urljoin(base_url, href),
+                })
+                title_buffer = ""
+                continue
+
+            # Texto solto entre o marcador e o link = titulo do episodio
+            if isinstance(node, str):
+                parent_name = getattr(getattr(node, 'parent', None), 'name', None)
+                if parent_name in ('strong', 'a', 'span'):
+                    continue
+                if re.match(r'^\s*Assistir\s*$', node):
+                    continue
+                title_buffer += node
+
+        return [s for s in seasons if s['episodes']]
+
+    @staticmethod
+    def _extract_season_number(label: str) -> int:
+        """Extrai o numero da temporada de um rotulo (ex: '2ª Temporada' -> 2)."""
+        m = re.search(r'(\d+)', label)
+        return int(m.group(1)) if m else 1
+
+    @staticmethod
     def get_video_stream_url(html: str) -> Optional[str]:
         """Extract the actual video stream URL from player page"""
         soup = BeautifulSoup(html, 'html.parser')
@@ -967,6 +1063,86 @@ class InteractiveMenu:
             return None
         return categories[int(choice)-1].url
     
+    def show_season_episode_selector(self, video: VideoItem) -> Optional[Dict]:
+        """Exibe as temporadas de uma serie e deixa o usuario escolher um episodio.
+
+        Retorna o dict do episodio escolhido ({'number','title','url'}) ou None.
+        """
+        seasons = video.episodes or []
+        if not seasons:
+            return None
+
+        console.print(Panel.fit(f"[bold cyan]{video.title}[/bold cyan]", border_style="cyan"))
+
+        # Se houver apenas uma temporada, vai direto para os episodios.
+        if len(seasons) == 1:
+            return self._show_episode_list(seasons[0], video)
+
+        # Escolha da temporada
+        console.print("[bold]TEMPORADAS[/bold]\n")
+        for i, season in enumerate(seasons, 1):
+            console.print(f"  [bold]{i}.[/bold] {season.get('season', 'Temporada')} "
+                          f"[dim]({len(season.get('episodes', []))} episódios)[/dim]")
+        console.print(f"  [bold]{len(seasons)+1}.[/bold] 🔙 Voltar")
+
+        max_choice = len(seasons) + 1
+        choice = Prompt.ask("Temporada", choices=[str(i) for i in range(1, max_choice + 1)],
+                            default=str(max_choice))
+        if int(choice) == max_choice:
+            return None
+        return self._show_episode_list(seasons[int(choice) - 1], video)
+
+    def _show_episode_list(self, season: Dict, video: VideoItem) -> Optional[Dict]:
+        """Exibe a lista de episodios de uma temporada."""
+        episodes = season.get('episodes', [])
+        if not episodes:
+            console.print("[yellow]Nenhum episódio encontrado nesta temporada[/yellow]")
+            return None
+
+        label = season.get('season', 'Temporada')
+
+        per_page = self.app.config.get('items_per_page', 20) if hasattr(self, 'app') else 20
+        page = 1
+        total_pages = max(1, (len(episodes) + per_page - 1) // per_page)
+
+        while True:
+            start = (page - 1) * per_page
+            end = min(start + per_page, len(episodes))
+            console.print(Panel.fit(
+                f"[bold cyan]{label} — {len(episodes)} episódios "
+                f"(página {page}/{total_pages})[/bold cyan]",
+                border_style="cyan"))
+            table = Table(box=box.ROUNDED, show_header=True, header_style="bold cyan")
+            table.add_column("Ep", style="dim", width=5)
+            table.add_column("Título", style="white", min_width=35)
+            table.add_column("Audio", style="green", width=10)
+            for i in range(start, end):
+                ep = episodes[i]
+                audio = 'dub'
+                m = re.search(r'audio=(\w+)', ep.get('url', ''))
+                if m:
+                    audio = {'dub': 'Dublado', 'leg': 'Legendado'}.get(m.group(1), m.group(1))
+                table.add_row(str(i + 1), ep.get('title', f"Episódio {ep.get('number', i+1)}")[:60], audio)
+            console.print(table)
+            console.print()
+            console.print("  [bold]N[/bold] Próxima  [bold]P[/bold] Anterior  [bold]V[/bold] Voltar")
+
+            choice = Prompt.ask("Episódio (número) ou comando", default="v").strip().lower()
+            if choice in ('n', 'p', 'v', 'b'):
+                if choice == 'n' and page < total_pages:
+                    page += 1
+                    continue
+                if choice == 'p' and page > 1:
+                    page -= 1
+                    continue
+                return None
+            if choice.isdigit():
+                idx = int(choice) - 1
+                if 0 <= idx < len(episodes):
+                    return episodes[idx]
+                console.print("[red]Opção inválida[/red]")
+                continue
+
     def show_video_list(self, videos: List[VideoItem], title: str = "RESULTADOS") -> Optional[VideoItem]:
         """Display video list and let user select one"""
         if not videos:
@@ -992,6 +1168,8 @@ class InteractiveMenu:
                     info_parts.append(f"👁 {video.views}")
                 if video.date:
                     info_parts.append(f"📅 {video.date[:10]}")
+                if video.is_series and video.episode_count:
+                    info_parts.append(f"📺 {video.episode_count} eps")
                 info = " | ".join(info_parts) if info_parts else ""
                 
                 table.add_row(str(i), video.title[:60], video.quality or "HD", vtype, info)
@@ -1213,7 +1391,73 @@ class RedeCanaisApp:
         
         channels = self.parser.parse_tv_channels(html)
         return channels
-    
+
+    def load_series_episodes(self, video: VideoItem) -> bool:
+        """Carrega as temporadas/episodios de uma serie.
+
+        Retorna True se encontrou episodios.
+        """
+        if video.episodes:
+            return True
+
+        html = self.fetch_page(video.url, use_cache=False)
+        if not html:
+            return False
+
+        seasons = self.parser.parse_series_episodes(html)
+        if not seasons:
+            return False
+
+        video.episodes = seasons
+        video.episode_count = sum(len(s.get('episodes', [])) for s in seasons)
+        return True
+
+    def play_series(self, video: VideoItem):
+        """Abre o seletor de temporada/episodio e reproduz o episodio escolhido."""
+        if not self.load_series_episodes(video):
+            console.print("[red]Não foi possível carregar os episódios desta série.[/red]")
+            console.print("[yellow]Tentando abrir a página no navegador...[/yellow]")
+            self.open_in_browser(video.url)
+            return
+
+        episode = self.menu.show_season_episode_selector(video)
+        if not episode:
+            return
+
+        season_label = ''
+        for season in video.episodes:
+            if episode in season.get('episodes', []):
+                season_label = season.get('season', '')
+                break
+
+        ep_title = episode.get('title') or f"Episódio {episode.get('number', '?')}"
+        ep_number = episode.get('number', '?')
+
+        console.print(f"[cyan]▶ {season_label} · Episódio {ep_number}: {ep_title}[/cyan]")
+
+        # Cria um VideoItem para o episodio, reaproveitando os metadados da serie
+        ep_video = VideoItem(
+            id=video.id,
+            title=f"{video.title} - {season_label} Episódio {ep_number}".strip(' -'),
+            url=episode['url'],
+            thumbnail=video.thumbnail,
+            category=video.category,
+            duration=video.duration,
+            views=video.views,
+            date=video.date,
+            quality=video.quality,
+            is_new=video.is_new,
+            is_series=False,
+            episode_count=0,
+            episodes=[],
+            description=video.description,
+            rating=video.rating,
+            year=video.year,
+            cast=video.cast,
+            genre=video.genre,
+        )
+        self.play_video(ep_video)
+
     def get_video_stream(self, video: VideoItem) -> Optional[str]:
         """Get the actual stream URL (m3u8/mp4) by calling the player's resolve API"""
         # Try direct video page first to get iframe
@@ -1876,8 +2120,10 @@ class RedeCanaisApp:
         history = self.config.get('watch_history', [])
         # Remove if already exists
         history = [h for h in history if h.get('id') != video.id]
-        # Add to front
-        history.insert(0, video.to_dict())
+        # Add to front (sem a lista de episodios: infla o config sem necessidade)
+        entry = video.to_dict()
+        entry['episodes'] = []
+        history.insert(0, entry)
         # Keep only last 50
         self.config.set('watch_history', history[:50])
     
@@ -1885,7 +2131,10 @@ class RedeCanaisApp:
         """Add video to favorites"""
         favorites = self.config.get('favorites', [])
         if not any(f.get('id') == video.id for f in favorites):
-            favorites.append(video.to_dict())
+            # Salva apenas a contagem de episodios (a lista completa e recarregada)
+            entry = video.to_dict()
+            entry['episodes'] = []
+            favorites.append(entry)
             self.config.set('favorites', favorites)
             console.print("[green]✓ Adicionado aos favoritos[/green]")
         else:
@@ -2132,8 +2381,19 @@ class RedeCanaisApp:
     
     def handle_video_selection(self, video: VideoItem):
         """Handle actions for selected video"""
+        # Carrega os episodios se for uma serie (para exibir a contagem)
+        if video.is_series and not video.episodes:
+            with console.status("[dim]Carregando episódios...[/dim]", spinner="dots"):
+                self.load_series_episodes(video)
+
+        is_series = video.is_series and bool(video.episodes)
+
         while True:
             console.print(Panel.fit(f"[bold]{video.title}[/bold]", border_style="cyan"))
+            if is_series:
+                total = video.episode_count
+                seasons = len(video.episodes)
+                console.print(f"  [dim]📺 {seasons} temporada(s) · {total} episódios[/dim]")
             console.print(f"  [bold]1.[/bold] ▶ Assistir")
             console.print(f"  [bold]2.[/bold] ⭐ Adicionar aos favoritos")
             console.print(f"  [bold]3.[/bold] 🌐 Abrir no navegador")
@@ -2143,7 +2403,10 @@ class RedeCanaisApp:
             choice = Prompt.ask("Ação", choices=["1", "2", "3", "4", "5"], default="1")
             
             if choice == "1":
-                self.play_video(video)
+                if is_series:
+                    self.play_series(video)
+                else:
+                    self.play_video(video)
             elif choice == "2":
                 self.add_to_favorites(video)
             elif choice == "3":
